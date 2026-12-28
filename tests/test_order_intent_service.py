@@ -143,14 +143,22 @@ def intent(
 def service(ledger: Mock, adapter: Mock) -> OrderService:
     accounts = Mock()
     accounts.get_by_external_account_id.return_value = broker_account()
+    if ledger is not None:
+        ledger.has_unresolved_intents.return_value = False
+    authorization = Mock()
+    authorization.authorize_manual_entry.return_value = None
+    authorization.authorize_exposure_increasing_replace.return_value = None
+    orders = Mock()
+    orders.list_orders.return_value = []
     return OrderService(
         settings=Settings(),
         broker_accounts=accounts,
         trade_plans=Mock(),
-        orders=Mock(),
+        orders=orders,
         executions=Mock(),
         longbridge_adapter=adapter,
         intent_ledger=ledger,
+        order_authorization=authorization,
     )
 
 
@@ -1001,3 +1009,54 @@ def test_no_order_resolution_requires_confirmation_and_never_calls_broker() -> N
         note="three zero-match checks complete",
     )
     adapter.submit_order.assert_not_called()
+
+
+def test_sync_cannot_import_an_order_into_a_different_account():
+    adapter = Mock()
+    svc = service(Mock(), adapter)
+    adapter.list_today_orders.return_value = [snapshot()]
+    svc.orders.get_by_external_order_id.return_value = local_order().model_copy(
+        update={"external_account_id": "other-fixture"}
+    )
+    with pytest.raises(LongbridgeIntegrationError, match="account"):
+        svc.sync_today_orders("LBPT10087357", ExecutionMode.PAPER)
+    svc.orders.update_order.assert_not_called()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("disagreement", [
+    {"symbol": "QQQ.US"}, {"side": OrderSide.SELL}, {"mode": ExecutionMode.LIVE},
+    {"quantity": 2}, {"limit_price": Decimal(10)}, {"remark": "other request"},
+])
+def test_contradictory_broker_identity_never_resolves_unknown(reverse, disagreement):
+    ledger, adapter = Mock(), Mock()
+    svc = service(ledger, adapter)
+    unknown = intent(state=TradingIntentState.UNKNOWN, request_hash="a" * 64)
+    ledger.list_intents.side_effect = lambda **kw: [unknown] if kw["state"] == unknown.state else []
+    good = snapshot().model_copy(update={"remark": unknown.broker_marker})
+    bad = good.model_copy(update=disagreement)
+    adapter.list_today_orders.return_value = [good if reverse else bad]
+    adapter.list_history_orders.return_value = [bad if reverse else good]
+    svc.orders.get_by_external_order_id.return_value = None
+    result = svc.reconcile_unresolved_intents(unknown.external_account_id)
+    assert result.unresolved_intents == 1
+    assert "conflict" in result.warnings[0].lower()
+    assert ledger.record_reconciliation_attempt.call_args.kwargs["zero_match"] is False
+    ledger.persist_broker_result.assert_not_called()
+
+
+def test_reconciliation_keeps_newer_fill_over_stale_working_history():
+    ledger, adapter = Mock(), Mock()
+    svc = service(ledger, adapter)
+    unknown = intent(state=TradingIntentState.UNKNOWN, request_hash="a" * 64)
+    ledger.list_intents.side_effect = lambda **kw: [unknown] if kw["state"] == unknown.state else []
+    good = snapshot().model_copy(update={"remark": unknown.broker_marker})
+    adapter.list_today_orders.return_value = [good]
+    adapter.list_history_orders.return_value = [good.model_copy(update={
+        "status": OrderStatus.SUBMITTED, "executed_quantity": 0, "executed_price": None,
+        "updated_at": NOW - timedelta(seconds=2),
+    })]
+    svc.orders.get_by_external_order_id.return_value = None
+    result = svc.reconcile_unresolved_intents(unknown.external_account_id)
+    assert result.resolved_intents == 1
+    assert ledger.persist_broker_result.call_args.kwargs["snapshot"].status == OrderStatus.FILLED

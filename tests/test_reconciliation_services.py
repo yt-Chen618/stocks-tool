@@ -1,6 +1,6 @@
 import asyncio
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
@@ -17,6 +17,7 @@ from stocks_tool.application.services.orders import OrderService
 from stocks_tool.application.services.reconciliation import ReconciliationCoordinator, ReconciliationScheduler
 from stocks_tool.core.config import Settings
 from stocks_tool.domain.enums import (
+    AccountSnapshotProvenance,
     AssetType,
     BrokerName,
     ExecutionMode,
@@ -49,7 +50,9 @@ class FakeSchedulerJobRunRepository:
     def __init__(self) -> None:
         self.runs: list[SchedulerJobRun] = []
 
-    def create_run(self, run: SchedulerJobRun, *, update_task_state: bool = True) -> SchedulerJobRun:
+    def create_run(
+        self, run: SchedulerJobRun, *, update_task_state: bool = True, lease_owner: str | None = None,
+    ) -> SchedulerJobRun:
         self.runs.append(run)
         return run
 
@@ -186,6 +189,8 @@ def build_account_snapshot() -> AccountSnapshot:
         id="snapshot-1",
         broker=BrokerName.LONGBRIDGE,
         account_id="LBPT10087357",
+        mode=ExecutionMode.PAPER,
+        provenance=AccountSnapshotProvenance.BROKER_SYNC,
         currency="USD",
         cash_balance=Decimal("12000.00"),
         net_liquidation=Decimal("15300.00"),
@@ -370,7 +375,7 @@ def test_reconciliation_coordinator_records_backoff_and_skip_scheduler_job_runs(
     backoff_run = scheduler_runs.runs[0]
     skipped_run = scheduler_runs.runs[1]
     assert backoff_run.backoff_seconds == 30
-    assert backoff_run.next_attempt_at == datetime(2026, 6, 15, 14, 30, 30, tzinfo=timezone.utc)
+    assert backoff_run.next_attempt_at == backoff_run.completed_at + timedelta(seconds=30)
     assert skipped_run.next_attempt_at == backoff_run.next_attempt_at
 
 
@@ -799,6 +804,9 @@ def test_sync_account_marks_syncing_then_success() -> None:
     assert first_call.kwargs["status"] == ReconciliationStatus.SYNCING
     assert second_call.kwargs["status"] == ReconciliationStatus.SUCCESS
     assert second_call.kwargs["synced_at"] == snapshot.captured_at
+    create_call = account_snapshots.create_account_snapshot.call_args
+    assert create_call.kwargs["provenance"] is AccountSnapshotProvenance.BROKER_SYNC
+    assert create_call.args[0].mode is ExecutionMode.PAPER
 
 
 def test_sync_account_marks_error_on_failure() -> None:
@@ -827,6 +835,40 @@ def test_sync_account_marks_error_on_failure() -> None:
     second_call = broker_accounts.update_account_sync_state.call_args_list[1]
     assert second_call.kwargs["status"] == ReconciliationStatus.ERROR
     assert second_call.kwargs["error"] == "quote bridge offline"
+
+
+@pytest.mark.parametrize(
+    ("update", "message"),
+    [
+        ({"account_id": "different-account"}, "different account"),
+        ({"mode": ExecutionMode.LIVE}, "different execution mode"),
+        ({"captured_at": datetime(2030, 1, 1, tzinfo=timezone.utc)}, "future"),
+    ],
+)
+def test_sync_account_rejects_untrusted_snapshot_identity_before_persist(
+    update: dict,
+    message: str,
+) -> None:
+    adapter = Mock()
+    broker_accounts = Mock()
+    account_snapshots = Mock()
+    broker_account = build_broker_account()
+    broker_accounts.get_by_external_account_id.return_value = broker_account
+    adapter.build_account_snapshot.return_value = build_account_snapshot().model_copy(update=update)
+    service = LongbridgeIntegrationService(
+        adapter=adapter,
+        broker_accounts=broker_accounts,
+        account_snapshots=account_snapshots,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        service.sync_account(
+            external_account_id=broker_account.external_account_id,
+            mode=ExecutionMode.PAPER,
+        )
+
+    account_snapshots.create_account_snapshot.assert_not_called()
+    assert broker_accounts.update_account_sync_state.call_args_list[-1].kwargs["status"] == ReconciliationStatus.ERROR
 
 
 def test_sync_today_orders_marks_syncing_then_success() -> None:
@@ -1862,3 +1904,24 @@ def test_reconciliation_coordinator_backs_off_remaining_spread_monitors_after_tr
     coordinator.run_once()
 
     assert strategy_service.monitor_spread.call_count == 1
+
+
+def test_backoff_starts_after_a_slow_failure_for_account_and_monitor():
+    coordinator = ReconciliationCoordinator(settings=Settings(), session_factory=MagicMock(), longbridge_adapter=Mock())
+    runs = FakeSchedulerJobRunRepository()
+    coordinator._scheduler_job_runs = runs
+    began = datetime.now(timezone.utc) - timedelta(minutes=5)
+    failed = Mock(side_effect=LongbridgeIntegrationError("timed out"))
+    assert not coordinator._run_account_task(
+        external_account_id="LBPT10087357", task_key="orders-sync",
+        task_label="order sync", now=began, callback=failed,
+    )
+    spreads = Mock()
+    spreads.list_spreads.side_effect = LongbridgeIntegrationError("timed out")
+    assert not coordinator._monitor_due_spreads(
+        external_account_id="LBPT10087357", spreads=spreads, strategy_service=Mock(), now=began,
+    )
+    assert len(runs.runs) == 2
+    for run in runs.runs:
+        assert run.status == SchedulerJobRunStatus.BACKOFF
+        assert run.next_attempt_at == run.completed_at + timedelta(seconds=run.backoff_seconds)

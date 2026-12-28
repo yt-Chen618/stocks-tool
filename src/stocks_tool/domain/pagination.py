@@ -50,6 +50,16 @@ def decode_cursor(
     resource: str,
     scope: dict[str, object],
 ) -> dict[str, object]:
+    cursor_scope, position = decode_cursor_parts(cursor, resource=resource)
+    if cursor_scope != scope:
+        raise CursorError("Pagination cursor does not match this query.")
+    return position
+
+
+def decode_cursor_parts(
+    cursor: str, *, resource: str,
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Read a dynamic window before the caller validates its complete query scope."""
     if not cursor or len(cursor) > 4096:
         raise CursorError("Invalid pagination cursor.")
     try:
@@ -62,12 +72,13 @@ def decode_cursor(
         raise CursorError("Invalid pagination cursor.")
     if payload.get("version") != 1 or payload.get("resource") != resource:
         raise CursorError("Pagination cursor does not match this resource.")
-    if payload.get("scope") != scope:
-        raise CursorError("Pagination cursor does not match this query.")
+    scope = payload.get("scope")
+    if not isinstance(scope, dict):
+        raise CursorError("Invalid pagination cursor scope.")
     position = payload.get("position")
     if not isinstance(position, dict):
         raise CursorError("Invalid pagination cursor position.")
-    return position
+    return scope, position
 
 
 def normalize_page_limit(limit: int | None, *, default: int = 50, maximum: int = 100) -> int:

@@ -121,6 +121,9 @@ def main() -> None:
                     payload={
                         "health": health,
                         "account_id": args.account_id,
+                        "broker_order_submit_allowed": False,
+                        "local_repair_executed": False,
+                        "destructive_actions_executed": False,
                         "inspected_spread_count": len(drill_items),
                         "eligible_count": eligible_count,
                         "blocked_count": blocked_count,

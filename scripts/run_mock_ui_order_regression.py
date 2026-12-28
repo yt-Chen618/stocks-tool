@@ -137,8 +137,8 @@ def run_browser_flow(
     )
     if completed.status != "completed" or completed.returncode != 0:
         detail = completed.stderr.strip() or completed.stdout.strip() or "Unknown browser regression failure."
-        error = RegressionError(f"Browser flow {completed.status}: {detail}")
-        error.process_status = completed.status
+        error = RegressionError(f"Browser flow exited with code {completed.returncode}: {detail}")
+        error.process_status = "failed" if completed.status == "completed" else completed.status
         error.process_cleanup = completed.cleanup
         raise error
     try:
@@ -285,7 +285,10 @@ def main() -> None:
                     )
                 try:
                     scenario_output = Path(child["stdout_log"]).read_text(encoding="utf-8")
-                    scenario_reports.append(json.loads(scenario_output))
+                    report = json.loads(scenario_output)
+                    if not isinstance(report, dict) or report.get("status") != "passed":
+                        raise RegressionError(f"Scenario {scenario} did not report a pass.")
+                    scenario_reports.append(report)
                 except (OSError, json.JSONDecodeError) as error:
                     raise RegressionError(f"Scenario {scenario} did not emit JSON evidence.") from error
         except Exception as error:

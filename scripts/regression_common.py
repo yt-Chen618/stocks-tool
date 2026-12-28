@@ -1293,6 +1293,8 @@ def build_report(
     }
     if error is not None:
         report["error"] = error
+    if session_id := os.environ.get("STOCKS_TOOL_PAPER_SESSION_RUN_ID"):
+        report["paper_session_run_id"] = session_id
     return report
 
 

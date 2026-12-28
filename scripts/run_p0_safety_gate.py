@@ -96,6 +96,10 @@ def child_specs(args: argparse.Namespace, evidence_dir: Path) -> list[dict[str, 
             ],
         },
         {
+            "name": "alembic-model-check",
+            "command": [sys.executable, "-m", "alembic", "check"],
+        },
+        {
             "name": "order-idempotency-preflight",
             "command": [
                 sys.executable,
@@ -132,6 +136,16 @@ def child_specs(args: argparse.Namespace, evidence_dir: Path) -> list[dict[str, 
                 str(ROOT / "scripts" / "run_recovery_ui_regression.py"),
                 "--json-output",
                 str(evidence_dir / "recovery-ui.json"),
+            ],
+        },
+        {
+            "name": "workbench-features",
+            "timeout_seconds": 600,
+            "command": [
+                sys.executable,
+                str(ROOT / "scripts" / "run_workbench_feature_regression.py"),
+                "--json-output",
+                str(evidence_dir / "workbench-features.json"),
             ],
         },
     ]

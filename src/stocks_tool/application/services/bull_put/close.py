@@ -197,7 +197,7 @@ class BullPutCloseOrchestrator:
             return self.execution.update_spread(
                 spread,
                 status=SpreadStatus.CLOSED,
-                closed_at=datetime.now(timezone.utc),
+                closed_at=self.execution.close_time(long_exit_order),
                 last_synced_at=datetime.now(timezone.utc),
                 updated_at=datetime.now(timezone.utc),
             )

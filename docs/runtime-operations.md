@@ -1,6 +1,6 @@
 # Runtime Operations
 
-Last updated: 2026-10-02
+Last updated: 2026-12-28
 
 ## Local Startup
 
@@ -21,9 +21,17 @@ Open:
 
 The canonical local paper account id is `LBPT10087357`.
 
-Dashboard mutation keys remain in session storage and are scoped to account and action. Known unknown outcomes also retain their intent identity across reloads. The loader clears those locks only after an exact ID/account/mode detail read confirms `persisted`, `rejected`, or `resolved_no_order`; missing rows, truncated lists and failed reads do not authorize clearing. A legacy unscoped key is migrated only when its stored account/signature proves ownership. Ambiguous legacy keys remain preserved and block a new key for that action until reviewed. A normal pending key alone is not a synthetic unknown intent.
+The paper credential is bound to `LONGBRIDGE_PAPER_ACCOUNT_ID` (default `LBPT10087357`). The live credential has no default binding. An explicit, distinct `LONGBRIDGE_LIVE_ACCOUNT_ID` is required even for a live account sync. These settings never enable live execution. Ensure the credential actually belongs to the configured account. The installed SDK does not return an account number with every balance response. When a provider account number is present it must agree with the binding.
+
+Use a fresh USD account sync before adding exposure. Account observation time starts before the first SDK read. Manual opening requires a matching live quote within 15 seconds and a trusted account snapshot within 120 seconds at final authorization. A market or trigger-only order needs verified closing capacity. Closing availability considers working orders, fills observed since the snapshot and broker-reported available quantity. Option exposure and valuation use contract units. Standard unadjusted U.S. contracts default to 100 shares for display when no multiplier is reported. An unknown adjusted multiplier blocks valuation. Existing snapshot amounts are preserved.
+
+The dashboard writes an account-scoped dispatch record before sending a confirmed broker mutation. An interrupted response, HTTP timeout, ambiguous server failure or key conflict keeps the account blocked across reload. Refresh to reconcile using the exact intent ID or `GET /ops/trade-action-status` with the original key. Only `persisted`, `rejected` or `resolved_no_order` in the correct scope can release the lock. If no matching action is found, preserve the browser session and inspect order history and audit evidence. Do not generate a replacement key. The read endpoint never retries the order.
+
+See [Longbridge position fields](https://open.longbridge.com/docs/trade/asset/stock), [trade operations](https://open.longbridge.com/docs/qa/trade) and [option quote metadata](https://open.longbridge.com/docs/quote/pull/option-quote) for the provider contracts.
 
 ## P0 Migration and Release Procedure
+
+For the current release read the [December upgrade and rollback steps](database.md#december-2026-upgrade) before changing the operator database.
 
 Keep `ALLOW_LIVE_TRADING=false` throughout the release. Before migration, stop the API/scheduler, activate the Bull Put entry kill switch, back up PostgreSQL, and run the duplicate external-order preflight:
 
@@ -69,6 +77,8 @@ For rollback, stop the app and scheduler first. Preserve migration `20260711_001
 | Regression scripts | smoke and unattended workflows | write JSON reports to `artifacts/` when preserving evidence |
 
 ## Scheduler Posture
+
+The scheduler publishes the active loop heartbeat separately from overall read-only readiness. Backoff starts at failure completion. Leases use a distinct owner per attempt. Long tasks renew through an independent database session. Expired or superseded attempts remain in observation history with `lease_status=lost` and cannot replace the latest task state or authorize dependent work.
 
 The scheduler is currently in-process. It handles:
 
@@ -240,6 +250,69 @@ Use `GET /ops/market-data-runtime` to inspect the local session without triggeri
 The report is read-only and always records `broker_order_submit_allowed=false`, `local_repair_executed=false`, and `destructive_actions_executed=false`.
 
 Trade authorization uses stricter evidence than previews. Covered Call open and replacement roll-open require live underlying and selected-option snapshots no older than `COVERED_CALL_STRATEGY__TRADE_AUTHORIZATION_MAX_QUOTE_AGE_SECONDS` (default `15`), then recheck contract identity, liquidity, and covered shares. Bull Put locked execution likewise refreshes its underlying and both selected legs. Risk-reducing Covered Call buyback remains allowed before replacement-leg authorization; if refresh fails after the buyback fills, the roll stops at manual action instead of guessing a replacement order.
+
+## Professional workbench operations
+
+`/health/live` reports process liveness. `/health/ready` reports dependency and
+read-only service readiness; it never grants permission to trade. Requests receive
+an `X-Request-ID` for joining a displayed failure to server diagnostics. Error
+responses do not expose connection URLs or provider credentials.
+
+Before schema upgrades, make a new custom-format backup and manifest. The backup
+and restore tools use an explicit `DATABASE_URL` environment value and never load
+`.env`. With the existing local PostgreSQL container, the commands are:
+
+```powershell
+.venv\Scripts\python.exe scripts\backup_database.py --docker-container stocks-tool-postgres --output-dir artifacts\database-backups
+.venv\Scripts\python.exe scripts\restore_database.py --docker-container stocks-tool-postgres --manifest <new-manifest-path> --target-database stocks_tool_restore_<unique-suffix>
+```
+
+The target must be a new isolated database. Restore verifies table content,
+constraints, and column metadata; it cannot overwrite the operator database.
+Apply migrations to the isolated copy and compare the original-column projection
+before upgrading the operator database. Keep ambiguous historical snapshot modes
+unknown. For application rollback, first use read-only service operation; do not
+delete history or guess how mixed-mode records should be merged during downgrade.
+For that read-only recovery session, override all Longbridge and advisor
+credential environment variables with empty values, and disable reconciliation,
+backtest dispatch and market-data prewarm in the process environment. Do not edit
+the saved `.env`, or reconnect broker credentials to older code that cannot
+enforce the new mode/provenance contract. Prefer inspecting the isolated restored
+database with the current read models over downgrading mixed-mode business data.
+
+Backtest data belongs under `BACKTEST_DATA_ROOT` (default `data/backtesting`).
+`BACKTEST_RESULT_ROOT` defaults to `artifacts/backtests/results`. Both are separate
+from broker records. Review local provider licensing and canonical file schemas
+before registering a dataset; the application never purchases or downloads data.
+
+```powershell
+.venv\Scripts\python.exe scripts\backtest.py doctor --require-docker
+.venv\Scripts\python.exe scripts\backtest.py register <dataset-registration.json>
+.venv\Scripts\python.exe scripts\backtest.py validate <dataset-id> --strategy bull_put
+.venv\Scripts\python.exe scripts\backtest.py run <backtest-request.json>
+```
+
+The default `run` waits for a terminal state; `--queue` explicitly requests a
+durable queued task. The application dispatcher leases one job at a time. Set
+`BACKTEST_DISPATCHER_ENABLED=false` for read-only verification processes. Cancelling
+or shutting down affects only the exact container owned by that job. Interrupted
+or ownership-unknown runs do not become successful results.
+
+Provision the digest in `adapters/backtesting/engine_lock.py` from the official
+QuantConnect image before running. The launcher uses `--pull never`, no network,
+read-only input mounts and a separate output directory. The smoke command
+`scripts/lean_offline_smoke.py` is a software fixture check, not historical strategy
+validation. Missing licensed full-range data remains `BLOCKED_DATA`.
+
+The canonical quote contract carries observation/availability times and explicit
+bid/ask sizes. Trade volume is not quoted liquidity. Missing sizes, stale quotes
+or fill-forward quotes cannot authorize a simulated fill. The LEAN fill model
+uses ask for buys and bid for sells, limits each fill to observed size, and
+records partial legs before a strategy becomes active. Supported corporate-action
+imports include stock splits and cash dividends; unsupported actions fail closed
+instead of disappearing from results. Standard option contracts use a 100-share
+multiplier; unsupported adjusted-contract models require an explicit extension
+and new validation before formal history can pass.
 
 ## Artifact Guidance
 

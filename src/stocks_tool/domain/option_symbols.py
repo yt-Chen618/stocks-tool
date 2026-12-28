@@ -10,7 +10,7 @@ from stocks_tool.domain.models import AccountSnapshot, PositionSnapshot
 
 
 _US_OPTION_SYMBOL = re.compile(
-    r"^(?P<underlying>[A-Z0-9._-]+?)(?P<expiry>\d{6})(?P<right>[CP])(?P<strike>\d{6,8})\.US$",
+    r"^(?P<underlying>[A-Z0-9._-]+?)(?P<expiry>\d{6})(?P<right>[CP])(?P<strike>\d{1,8})\.US$",
     re.IGNORECASE,
 )
 _NEW_YORK = ZoneInfo("America/New_York")
@@ -43,6 +43,18 @@ def parse_us_option_symbol(symbol: str) -> ParsedUsOptionSymbol | None:
         right=match.group("right").upper(),
         strike=Decimal(match.group("strike")) / Decimal("1000"),
     )
+
+
+def position_contract_multiplier(parsed: ParsedUsOptionSymbol, reported: object) -> Decimal | None:
+    """Resolve the share multiplier for valuation, without guessing an adjusted root."""
+    if reported is None:
+        root = parsed.underlying_symbol.removesuffix(".US")
+        return None if any(ch.isdigit() for ch in root) else Decimal("100")
+    try:
+        value = Decimal(str(reported))
+    except (ValueError, ArithmeticError):
+        return None
+    return value if value.is_finite() and value > 0 else None
 
 
 def same_day_expiring_option_positions(

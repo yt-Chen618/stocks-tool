@@ -50,6 +50,34 @@ class SQLAlchemyStrategyExperimentRepository(StrategyExperimentRepository):
 
     def create_proposal(self, request: CreateStrategyProposalRequest) -> StrategyProposal:
         proposal = self._proposal_from_request(request)
+        if proposal.strategy_id == "covered_call_v1" and proposal.proposed_action == "roll_covered_call":
+            source_id = (proposal.candidate_payload or {}).get("source_proposal_id")
+            if isinstance(source_id, str) and source_id:
+                # Serialize concurrent proposals on their existing, immutable source ID.
+                source = self.session.scalar(
+                    select(StrategyProposalRecord).where(StrategyProposalRecord.id == source_id)
+                    .with_for_update().execution_options(populate_existing=True)
+                )
+                if (
+                    source is None or source.status != StrategyProposalStatus.EXECUTED.value
+                    or source.external_account_id != proposal.external_account_id
+                    or source.execution_mode != proposal.mode.value
+                    or source.strategy_id != proposal.strategy_id or source.symbol != proposal.symbol
+                ):
+                    raise ValueError("The roll source is unavailable or belongs to another scope.")
+                existing = self.session.scalar(
+                    select(StrategyProposalRecord.id).where(
+                        StrategyProposalRecord.external_account_id == proposal.external_account_id,
+                        StrategyProposalRecord.execution_mode == proposal.mode.value,
+                        StrategyProposalRecord.strategy_id == proposal.strategy_id,
+                        StrategyProposalRecord.symbol == proposal.symbol,
+                        StrategyProposalRecord.proposed_action == proposal.proposed_action,
+                        StrategyProposalRecord.status.in_(("pending", "approved")),
+                        StrategyProposalRecord.candidate_payload["source_proposal_id"].as_string() == source_id,
+                    ).limit(1)
+                )
+                if existing:
+                    raise ValueError("This covered call already has an active roll proposal.")
         record = StrategyProposalRecord(id=proposal.id)
         self.session.add(record)
         self._apply_proposal(record, proposal)
@@ -1094,6 +1122,7 @@ class SQLAlchemyStrategyExperimentRepository(StrategyExperimentRepository):
         *,
         external_account_id: str | None = None,
         source: str | None = None,
+        mode: ExecutionMode | None = None,
         limit: int = 20,
     ) -> list[StrategyAdvisorRun]:
         query = (
@@ -1105,6 +1134,8 @@ class SQLAlchemyStrategyExperimentRepository(StrategyExperimentRepository):
             query = query.where(StrategyAdvisorRunRecord.external_account_id == external_account_id)
         if source is not None:
             query = query.where(StrategyAdvisorRunRecord.source == source.strip().lower())
+        if mode is not None:
+            query = query.where(StrategyAdvisorRunRecord.execution_mode == mode.value)
         return [self._to_advisor_run(record) for record in self.session.execute(query).scalars().all()]
 
     def _resolve_broker_account_id(self, external_account_id: str) -> str | None:

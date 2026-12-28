@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -25,6 +26,7 @@ from stocks_tool.application.services.market_event_provider_ingestion import (
     SettingsMarketEventProviderFactory,
 )
 from stocks_tool.application.services.orders import OrderService
+from stocks_tool.application.services.order_authorization import OrderAuthorizationService
 from stocks_tool.application.services.risk import RiskService
 from stocks_tool.application.services.zero_dte_lottery_strategy import (
     ZeroDteLotteryStrategyService,
@@ -133,7 +135,7 @@ class ReconciliationCoordinator:
         self._scheduler_job_runs: SchedulerJobRunRepository | None = None
         self._scheduler_task_states: SchedulerTaskStateRepository | None = None
         self._strategy_audit_events: StrategyAuditEventRepository | None = None
-        self._scheduler_lease_owner = f"pid-{os.getpid()}:{id(self)}"
+        self._active_lease: tuple[str, str, str] | None = None
 
     def run_once(self) -> None:
         with self.session_factory() as session:
@@ -151,6 +153,11 @@ class ReconciliationCoordinator:
             self._strategy_audit_events = SQLAlchemyStrategyAuditEventRepository(session)
             market_events = SQLAlchemyMarketEventRepository(session)
             experiments = SQLAlchemyStrategyExperimentRepository(session)
+            order_authorization = OrderAuthorizationService(
+                orders=orders,
+                account_snapshots=account_snapshots,
+                market_data=self.longbridge_adapter,
+            )
             account_service = LongbridgeIntegrationService(
                 adapter=self.longbridge_adapter,
                 broker_accounts=broker_accounts,
@@ -165,6 +172,7 @@ class ReconciliationCoordinator:
                 longbridge_adapter=self.longbridge_adapter,
                 audit_events=self._strategy_audit_events,
                 intent_ledger=SQLAlchemyTradingIntentLedger(session),
+                order_authorization=order_authorization,
             )
             journal_service = JournalService(
                 journals=SQLAlchemyJournalRepository(session),
@@ -193,6 +201,7 @@ class ReconciliationCoordinator:
                 order_service=order_service,
                 market_events=market_events,
                 audit_events=self._strategy_audit_events,
+                order_authorization=order_authorization,
             )
             zero_dte_lottery_service = ZeroDteLotteryStrategyService(
                 settings=self.settings,
@@ -216,7 +225,7 @@ class ReconciliationCoordinator:
                     external_account_id=broker_account.external_account_id,
                     task_key="order-intent-reconciliation",
                     task_label="order intent reconciliation",
-                    now=now,
+                    now=datetime.now(timezone.utc),
                     callback=lambda: order_service.reconcile_unresolved_intents(
                         broker_account.external_account_id,
                         mode=ExecutionMode.PAPER,
@@ -244,7 +253,7 @@ class ReconciliationCoordinator:
                         external_account_id=broker_account.external_account_id,
                         task_key="orders-sync",
                         task_label="order reconciliation",
-                        now=now,
+                        now=datetime.now(timezone.utc),
                         callback=lambda: order_service.sync_today_orders(
                             external_account_id=broker_account.external_account_id,
                             mode=ExecutionMode.PAPER,
@@ -264,7 +273,7 @@ class ReconciliationCoordinator:
                         external_account_id=broker_account.external_account_id,
                         task_key="account-sync",
                         task_label="account reconciliation",
-                        now=now,
+                        now=datetime.now(timezone.utc),
                         callback=lambda: account_service.sync_account(
                             external_account_id=broker_account.external_account_id,
                             mode=ExecutionMode.PAPER,
@@ -285,7 +294,9 @@ class ReconciliationCoordinator:
                 same_day_option_entry_blocked = False
                 if account_ready:
                     latest_snapshot = account_snapshots.get_latest_account_snapshot(
-                        broker_account.external_account_id
+                        external_account_id=broker_account.external_account_id,
+                        mode=ExecutionMode.PAPER,
+                        trusted_only=True,
                     )
                     if isinstance(latest_snapshot, AccountSnapshot):
                         same_day_option_entry_blocked = self._guard_same_day_option_positions(
@@ -302,7 +313,7 @@ class ReconciliationCoordinator:
                         external_account_id=broker_account.external_account_id,
                         task_key="bull-put-intent-linkage",
                         task_label="bull put reconciled intent linkage",
-                        now=now,
+                        now=datetime.now(timezone.utc),
                         callback=lambda: strategy_service.relink_reconciled_order_intents(
                             external_account_id=broker_account.external_account_id,
                             mode=ExecutionMode.PAPER,
@@ -316,7 +327,7 @@ class ReconciliationCoordinator:
                                 external_account_id=broker_account.external_account_id,
                                 spreads=spreads,
                                 strategy_service=strategy_service,
-                                now=now,
+                                now=datetime.now(timezone.utc),
                             )
                             if not monitor_ready:
                                 bull_put_cycle_ready = False
@@ -337,7 +348,7 @@ class ReconciliationCoordinator:
                             external_account_id=broker_account.external_account_id,
                             task_key="covered-call-lifecycle",
                             task_label="covered call lifecycle reconciliation",
-                            now=now,
+                            now=datetime.now(timezone.utc),
                             callback=lambda: self._reconcile_covered_call_lifecycle(
                                 external_account_id=broker_account.external_account_id,
                                 covered_call_service=covered_call_service,
@@ -349,7 +360,7 @@ class ReconciliationCoordinator:
                             external_account_id=broker_account.external_account_id,
                             task_key="covered-call-monitor",
                             task_label="covered call monitor",
-                            now=now,
+                            now=datetime.now(timezone.utc),
                             callback=lambda: self._monitor_covered_call_proposals(
                                 external_account_id=broker_account.external_account_id,
                                 experiments=experiments,
@@ -369,7 +380,7 @@ class ReconciliationCoordinator:
                             external_account_id=broker_account.external_account_id,
                             task_key="bull-put-scan",
                             task_label="bull put entry scan",
-                            now=now,
+                            now=datetime.now(timezone.utc),
                             callback=lambda: strategy_service.run_entry_scan(
                                 external_account_id=broker_account.external_account_id,
                                 mode=ExecutionMode.PAPER,
@@ -385,7 +396,7 @@ class ReconciliationCoordinator:
                         external_account_id=broker_account.external_account_id,
                         task_key="covered-call-propose",
                         task_label="covered call proposal scan",
-                        now=now,
+                        now=datetime.now(timezone.utc),
                         callback=lambda: self._run_covered_call_proposal_scan(
                             external_account_id=broker_account.external_account_id,
                             experiments=experiments,
@@ -400,7 +411,7 @@ class ReconciliationCoordinator:
                             external_account_id=broker_account.external_account_id,
                             task_key="bull-put-review",
                             task_label="bull put review",
-                            now=now,
+                            now=datetime.now(timezone.utc),
                             callback=lambda: strategy_service.run_review(
                                 external_account_id=broker_account.external_account_id,
                                 mode=ExecutionMode.PAPER,
@@ -411,7 +422,7 @@ class ReconciliationCoordinator:
                         external_account_id=broker_account.external_account_id,
                         task_key="pre-open-capture",
                         task_label="pre-open assessment capture",
-                        now=now,
+                        now=datetime.now(timezone.utc),
                         callback=lambda: strategy_service.capture_pre_open_run(
                             external_account_id=broker_account.external_account_id,
                             as_of=now,
@@ -422,7 +433,7 @@ class ReconciliationCoordinator:
                         external_account_id=broker_account.external_account_id,
                         task_key="pre-open-review",
                         task_label="pre-open review",
-                        now=now,
+                        now=datetime.now(timezone.utc),
                         callback=lambda: strategy_service.review_pre_open_run(
                             external_account_id=broker_account.external_account_id,
                             as_of=now,
@@ -535,6 +546,7 @@ class ReconciliationCoordinator:
                     else 0
                 ),
                 detail="Skipped because task backoff is active.",
+                update_task_state=False,
             )
             return False
         active_lease = self._try_acquire_task_lease(
@@ -574,13 +586,13 @@ class ReconciliationCoordinator:
             result = callback()
         except Exception as exc:
             if self._should_backoff_for_failure(exc):
+                completed_at = datetime.now(timezone.utc)
                 delay_seconds = self._record_task_backoff(
                     external_account_id=external_account_id,
                     task_key=task_key,
-                    now=now,
+                    now=completed_at,
                 )
                 state = self._automatic_task_backoffs.get((external_account_id, task_key))
-                completed_at = datetime.now(timezone.utc)
                 self._record_scheduler_job_run(
                     external_account_id=external_account_id,
                     task_key=task_key,
@@ -623,26 +635,22 @@ class ReconciliationCoordinator:
                 external_account_id,
             )
             return False
-        finally:
-            self._release_task_lease(
+        else:
+            self._clear_task_backoff(
                 external_account_id=external_account_id,
                 task_key=task_key,
             )
-        self._clear_task_backoff(
-            external_account_id=external_account_id,
-            task_key=task_key,
-        )
-        completed_at = datetime.now(timezone.utc)
-        self._record_scheduler_job_run(
-            external_account_id=external_account_id,
-            task_key=task_key,
-            task_label=task_label,
-            status=SchedulerJobRunStatus.SUCCEEDED,
-            started_at=now,
-            completed_at=completed_at,
-            raw_payload=self._scheduler_result_payload(result),
-        )
-        return True
+            return self._record_scheduler_job_run(
+                external_account_id=external_account_id,
+                task_key=task_key,
+                task_label=task_label,
+                status=SchedulerJobRunStatus.SUCCEEDED,
+                started_at=now,
+                completed_at=datetime.now(timezone.utc),
+                raw_payload=self._scheduler_result_payload(result),
+            )
+        finally:
+            self._release_task_lease(external_account_id=external_account_id, task_key=task_key)
 
     def _monitor_due_spreads(
         self,
@@ -678,6 +686,7 @@ class ReconciliationCoordinator:
                     else 0
                 ),
                 detail="Skipped because task backoff is active.",
+                update_task_state=False,
             )
             return False
         active_lease = self._try_acquire_task_lease(
@@ -801,10 +810,11 @@ class ReconciliationCoordinator:
                 )
             except Exception as exc:
                 if self._should_backoff_for_failure(exc):
+                    completed_at = datetime.now(timezone.utc)
                     delay_seconds = self._record_task_backoff(
                         external_account_id=external_account_id,
                         task_key=task_key,
-                        now=now,
+                        now=completed_at,
                     )
                     state = self._automatic_task_backoffs.get((external_account_id, task_key))
                     self._record_scheduler_job_run(
@@ -813,7 +823,7 @@ class ReconciliationCoordinator:
                         task_label="bull put monitor",
                         status=SchedulerJobRunStatus.BACKOFF,
                         started_at=now,
-                        completed_at=datetime.now(timezone.utc),
+                        completed_at=completed_at,
                         next_attempt_at=state.next_attempt_at if state is not None else None,
                         backoff_seconds=delay_seconds,
                         consecutive_failures=state.consecutive_failures if state is not None else 1,
@@ -854,13 +864,13 @@ class ReconciliationCoordinator:
                     strategy_service.monitor_spread(spread.id, as_of=now)
                 except Exception as exc:
                     if self._should_backoff_for_failure(exc):
+                        completed_at = datetime.now(timezone.utc)
                         delay_seconds = self._record_task_backoff(
                             external_account_id=external_account_id,
                             task_key=task_key,
-                            now=now,
+                            now=completed_at,
                         )
                         state = self._automatic_task_backoffs.get((external_account_id, task_key))
-                        completed_at = datetime.now(timezone.utc)
                         self._record_scheduler_job_run(
                             external_account_id=external_account_id,
                             task_key=task_key,
@@ -895,13 +905,13 @@ class ReconciliationCoordinator:
                     continue
                 executed_monitor = True
                 monitored_count += 1
-        if executed_monitor:
+        if executed_monitor and not failed_count:
             self._clear_task_backoff(
                 external_account_id=external_account_id,
                 task_key=task_key,
             )
             completed_at = datetime.now(timezone.utc)
-            self._record_scheduler_job_run(
+            return self._record_scheduler_job_run(
                 external_account_id=external_account_id,
                 task_key=task_key,
                 task_label="bull put monitor",
@@ -914,7 +924,6 @@ class ReconciliationCoordinator:
                     "failed_spreads": failed_count,
                 },
             )
-            return True
         if failed_count:
             completed_at = datetime.now(timezone.utc)
             self._record_scheduler_job_run(
@@ -928,16 +937,15 @@ class ReconciliationCoordinator:
                 raw_payload={"failed_spreads": failed_count},
             )
             return False
-        self._record_scheduler_job_run(
+        return self._record_scheduler_job_run(
             external_account_id=external_account_id,
             task_key=task_key,
             task_label="bull put monitor",
             status=SchedulerJobRunStatus.SKIPPED,
             started_at=now,
-            completed_at=now,
+            completed_at=datetime.now(timezone.utc),
             detail="No monitorable bull put spread was due.",
         )
-        return True
 
     def _run_covered_call_proposal_scan(
         self,
@@ -1208,9 +1216,11 @@ class ReconciliationCoordinator:
         detail: str | None = None,
         raw_payload: dict | None = None,
         update_task_state: bool = True,
-    ) -> None:
+    ) -> bool:
         if self._scheduler_job_runs is None:
-            return
+            return self._scheduler_task_states is None
+        lease = self._active_lease
+        owner = lease[2] if lease and lease[:2] == (external_account_id, task_key) else None
         duration_ms = None
         if completed_at is not None:
             duration_ms = max(0, int((completed_at - started_at).total_seconds() * 1000))
@@ -1232,10 +1242,16 @@ class ReconciliationCoordinator:
                     raw_payload=raw_payload,
                 ),
                 update_task_state=update_task_state,
+                lease_owner=owner,
             )
             self._append_scheduler_audit_event(run)
+            if (run.raw_payload or {}).get("lease_status") == "lost":
+                self._automatic_task_backoffs.pop((external_account_id, task_key), None)
+                return False
+            return True
         except Exception as exc:
-            logger.debug("Failed to record scheduler job run for %s: %s", task_key, exc)
+            logger.warning("Failed to record scheduler job run for %s: %s", task_key, exc)
+            return False
 
     def _record_scheduler_lease_unavailable(
         self,
@@ -1267,12 +1283,13 @@ class ReconciliationCoordinator:
     ) -> SchedulerTaskState | None | object:
         if self._scheduler_task_states is None:
             return None
+        owner = f"pid-{os.getpid()}:{uuid4().hex}"
         try:
             lease = self._scheduler_task_states.try_acquire_lease(
                 external_account_id=external_account_id,
                 job_key=task_key,
                 job_label=task_label,
-                lease_owner=self._scheduler_lease_owner,
+                lease_owner=owner,
                 lease_expires_at=now + timedelta(seconds=self._task_lease_ttl_seconds()),
                 now=now,
             )
@@ -1283,9 +1300,24 @@ class ReconciliationCoordinator:
                 exc,
             )
             return _SCHEDULER_LEASE_UNAVAILABLE
-        if lease.lease_owner == self._scheduler_lease_owner:
+        if lease.lease_owner == owner:
+            self._active_lease = (external_account_id, task_key, owner)
             return None
         return lease
+
+    def renew_active_lease(self) -> None:
+        lease = self._active_lease
+        if lease is None:
+            return
+        account_id, job_key, owner = lease
+        # The coordinator's transaction belongs to its worker thread. Renew
+        # only the captured attempt from a separate short-lived session.
+        with self.session_factory() as session:
+            now = datetime.now(timezone.utc)
+            SQLAlchemySchedulerJobRunRepository(session).renew_lease(
+                external_account_id=account_id, job_key=job_key, lease_owner=owner,
+                now=now, lease_expires_at=now + timedelta(seconds=self._task_lease_ttl_seconds()),
+            )
 
     def _release_task_lease(
         self,
@@ -1293,13 +1325,16 @@ class ReconciliationCoordinator:
         external_account_id: str,
         task_key: str,
     ) -> None:
-        if self._scheduler_task_states is None:
+        lease = self._active_lease
+        if self._scheduler_task_states is None or not lease or lease[:2] != (external_account_id, task_key):
             return
+        self._active_lease = None
+        owner = lease[2]
         try:
             self._scheduler_task_states.release_lease(
                 external_account_id=external_account_id,
                 job_key=task_key,
-                lease_owner=self._scheduler_lease_owner,
+                lease_owner=owner,
             )
         except Exception as exc:
             logger.debug("Failed to release scheduler task lease for %s: %s", task_key, exc)
@@ -1424,21 +1459,33 @@ class ReconciliationScheduler:
         self.coordinator = coordinator
         self.poll_interval_seconds = poll_interval_seconds
         self._stop_event = asyncio.Event()
+        self.heartbeat_at: datetime | None = None
 
     async def run(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                await asyncio.to_thread(self.coordinator.run_once)
-            except Exception:
-                logger.exception("Automatic reconciliation loop failed.")
-
-            try:
-                await asyncio.wait_for(
-                    self._stop_event.wait(),
-                    timeout=self.poll_interval_seconds,
-                )
-            except asyncio.TimeoutError:
-                continue
+        try:
+            while not self._stop_event.is_set():
+                # A stalled coordinator must eventually go stale. A timer
+                # independent of actual work would mask a hung broker read.
+                self.heartbeat_at = datetime.now(timezone.utc)
+                try:
+                    work = asyncio.create_task(asyncio.to_thread(self.coordinator.run_once))
+                    while not work.done():
+                        done, _ = await asyncio.wait({work}, timeout=max(1, self.poll_interval_seconds))
+                        if not done:
+                            try:
+                                await asyncio.to_thread(self.coordinator.renew_active_lease)
+                            except Exception:
+                                logger.exception("Scheduler lease renewal failed.")
+                    await work
+                except Exception:
+                    logger.exception("Automatic reconciliation loop failed.")
+                self.heartbeat_at = datetime.now(timezone.utc)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=self.poll_interval_seconds)
+                except asyncio.TimeoutError:
+                    continue
+        finally:
+            self.heartbeat_at = None
 
     async def stop(self) -> None:
         self._stop_event.set()

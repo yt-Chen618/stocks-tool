@@ -360,3 +360,64 @@ def test_orders_view_discards_aba_reload_feedback_after_own_refresh() -> None:
     assert result["generation"] == 4
     assert result["account"] == "A"
     assert not any("refreshed" in message.lower() for message in result["statuses"])
+
+
+def test_market_timeline_marks_incomplete_pages_and_keeps_loaded_rows():
+    result = run_node(r"""
+    (async () => {
+      const fs = require("fs"), vm = require("vm"), nodes = {};
+      global.document = {
+        getElementById: id => nodes[id] ||= {dataset:{}},
+        documentElement:{lang:"zh-CN"},body:{dataset:{}},addEventListener(){}
+      };
+      global.window = {StocksToolWorkbenchUI: {
+        getState:()=>({selectedAccountId:"A"}),accountId:()=>"A",text:zh=>zh,
+        escapeHtml:String, objectPayload:r=>r||{},arrayPayload:r=>r.items,
+        loadScopedReads:async()=>({values:{timeline:{items:[{title:"first"}],has_more:true,next_cursor:"abc"}},errors:{}}),
+        fetchJson:async()=>({items:[{title:"next"}],has_more:true,next_cursor:"abc"})
+      }};
+      vm.runInThisContext(fs.readFileSync("src/stocks_tool/ui/static/market-timeline-view.js","utf8"));
+      await window.StocksToolMarketTimeline.load();
+      process.stdout.write(JSON.stringify({
+        status:nodes["market-explanation-status"].textContent,
+        summary:nodes["market-explanation-summary"].textContent,
+        events:nodes["market-event-timeline"].innerHTML,
+      }));
+    })().catch(e=>{console.error(e);process.exit(1)});
+    """)
+    assert "部分" in result["status"]
+    assert "刷新" in result["summary"]
+    assert "first" in result["events"] and "next" in result["events"]
+
+
+def test_disappearing_account_invalidates_old_order_context_during_silent_refresh():
+    result = run_node(r"""
+    (async () => {
+      const fs = require("fs"), vm = require("vm");
+      global.window = {sessionStorage: {length:0}};
+      vm.runInThisContext(fs.readFileSync("src/stocks_tool/ui/static/account-loader.js","utf8"));
+      const state = {
+        selectedAccountId:"A", accountContextId:"A",accountLoadGeneration:3, coreDataHealthy:true,
+        accounts:[{external_account_id:"A"}],selectedOrderId:"A-1",
+        orders:[{id:"A-1",external_account_id:"A",mode:"paper"}],
+        latestSnapshot:{account_id:"A"},spreads:[{id:"A-spread"}],
+        recoveryStatus:{external_account_id:"A",mode:"paper",recovery_blocked:false},
+        selectedOrderExecutions:[{id:"A-execution"}],selectedOrderJournals:[{id:"A-journal"}],
+      };
+      const loader = window.StocksToolAccountLoader.createAccountLoader({
+        state,createOverlayStatus:()=>({}),formatPanelLoadLabel:key=>key,
+        fetchJson:async(url)=>{
+          if(url==="/broker-accounts")return [{external_account_id:"B"}];
+          throw new Error("All B reads temporarily unavailable");
+        },
+      });
+      await loader.refreshAccountsSilently();
+      process.stdout.write(JSON.stringify({
+        account:state.selectedAccountId,cleared:!state.orders.length && !state.spreads.length &&
+          !state.latestSnapshot && !state.selectedOrderId && !state.selectedOrderJournals.length &&
+          !state.selectedOrderExecutions.length, generation:state.accountLoadGeneration>3,
+        blocked:!state.coreDataHealthy && !state.recoveryStatus
+      }));
+    })().catch(e=>{console.error(e);process.exit(1)});
+    """)
+    assert result == {"account":"B", "cleared":True, "generation":True, "blocked":True}

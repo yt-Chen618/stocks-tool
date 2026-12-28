@@ -223,6 +223,10 @@ class CoveredCallLifecycleOrderGateway:
             action=action,
             leg=leg,
         )
+        if parent_action_intent_id and leg in {"roll_buyback", "short_call_close"}:
+            # A confirmed zero-fill rejection must not poison the source forever.
+            # The ledger serializes new attempts on the source, across both actions.
+            idempotency_key = f"{idempotency_key}:{parent_action_intent_id}"
         return self.order_service.submit_order(
             build_order_request(
                 external_account_id=proposal.external_account_id,

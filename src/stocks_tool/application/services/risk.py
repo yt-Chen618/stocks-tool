@@ -33,7 +33,10 @@ class RiskService:
             status = RiskStatus.BLOCK
             reasons.append("Plan risk cap exceeds the current architecture limit of 2%.")
 
-        if plan.estimated_max_loss is not None and account.net_liquidation > 0:
+        if account.currency.strip().upper() != "USD":
+            status = RiskStatus.BLOCK
+            reasons.append("U.S. trade plans require USD account values.")
+        elif plan.estimated_max_loss is not None and account.net_liquidation > 0:
             actual_risk_pct = plan.estimated_max_loss / account.net_liquidation
             if actual_risk_pct > plan.max_account_risk_pct:
                 status = RiskStatus.BLOCK
@@ -92,7 +95,11 @@ class RiskService:
             return_on_risk = max_profit / max_loss
 
         account_risk_pct = None
-        if account.net_liquidation > 0:
+        usd_account = account.currency.strip().upper() == "USD"
+        if not usd_account:
+            status = RiskStatus.BLOCK
+            reasons.append("U.S. spread risk sizing requires USD account values.")
+        elif account.net_liquidation > 0:
             account_risk_pct = max_loss / account.net_liquidation
         else:
             status = RiskStatus.BLOCK
@@ -105,7 +112,7 @@ class RiskService:
         if account.buying_power <= Decimal("0"):
             status = RiskStatus.BLOCK
             reasons.append("Buying power is not available.")
-        elif max_loss > account.buying_power:
+        elif usd_account and max_loss > account.buying_power:
             status = RiskStatus.BLOCK
             reasons.append("Estimated max loss exceeds current account buying power.")
 

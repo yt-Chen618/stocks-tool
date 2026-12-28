@@ -380,3 +380,58 @@ def test_working_spread_query_keeps_active_or_manual_rows_and_excludes_closed_ro
             assert {spread.id for spread in working} == {"working-open", "working-manual"}
     finally:
         engine.dispose()
+
+
+def test_close_settlement_is_atomic_idempotent_and_survives_stale_runtime_update():
+    import pytest
+    from sqlalchemy import event, select
+
+    from stocks_tool.db.models import JournalEntryRecord
+    from stocks_tool.domain.bull_put_settlement import BullPutSettlement
+    from stocks_tool.domain.models import BullPutStrategyRuntimeState, JournalEntry
+    from stocks_tool.ports.repository import ConcurrentSpreadUpdateError
+    from stocks_tool.repositories.sqlalchemy_bull_put_strategy_runtime_repository import (
+        SQLAlchemyBullPutStrategyRuntimeRepository,
+    )
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine, expire_on_commit=False, autoflush=False) as session:
+        repo = SQLAlchemyBullPutSpreadRepository(session)
+        runtime = SQLAlchemyBullPutStrategyRuntimeRepository(session)
+        start = repo.create_spread(_spread())
+        scope = {"external_account_id": start.external_account_id, "mode": start.mode}
+        stale = runtime.upsert_runtime_state(BullPutStrategyRuntimeState(
+            **scope, current_session_date=NOW.date(), daily_realized_pnl=Decimal("-20"),
+        ))
+        close = start.model_copy(update={
+            "status": SpreadStatus.CLOSED, "closed_at": NOW,
+            "raw_payload": {"close": {"settlement_status": "settled", "realized_pnl": "-35"}},
+        })
+        journal = JournalEntry(
+            **scope, id="journal-close-1", symbol="QQQ.US", entry_type="review",
+            title="Close", notes="Atomic fixture", created_at=NOW, updated_at=NOW,
+        )
+        command = BullPutSettlement(close, NOW.date(), Decimal("-35"), journal)
+
+        def fail_insert(*args):
+            raise RuntimeError("journal unavailable")
+
+        event.listen(JournalEntryRecord, "before_insert", fail_insert)
+        try:
+            with pytest.raises(RuntimeError, match="journal unavailable"):
+                repo.settle_close(command)
+        finally:
+            event.remove(JournalEntryRecord, "before_insert", fail_insert)
+        assert repo.get_spread(start.id).status == SpreadStatus.OPEN
+        assert runtime.get_runtime_state(**scope).daily_realized_pnl == Decimal("-20")
+        assert not session.scalars(select(JournalEntryRecord)).all()
+        saved = repo.settle_close(command)
+        assert saved.status == SpreadStatus.CLOSED
+        assert saved.version == start.version + 1
+        with pytest.raises(ConcurrentSpreadUpdateError):
+            repo.settle_close(command)
+        runtime.upsert_runtime_state(stale.model_copy(update={"manual_pause": True}))
+        assert runtime.get_runtime_state(**scope).daily_realized_pnl == Decimal("-55")
+        assert len(session.scalars(select(JournalEntryRecord)).all()) == 1
+    engine.dispose()

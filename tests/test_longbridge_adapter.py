@@ -866,3 +866,94 @@ def test_longbridge_datetime_normalizes_broker_wall_clock_labeled_as_utc() -> No
 
     assert normalized == datetime(2026, 5, 29, 13, 56, tzinfo=timezone.utc)
     adapter._executor.shutdown(wait=False, cancel_futures=True)
+
+
+@pytest.mark.parametrize(("account", "mode"), [
+    ("fixture-other", ExecutionMode.PAPER),
+    ("LBPT10087357", ExecutionMode.LIVE),
+])
+def test_unbound_account_never_reaches_trade_sdk(account, mode):
+    adapter = build_adapter()
+    adapter._run_sdk_action = Mock()
+    try:
+        with pytest.raises(LongbridgeConfigurationError, match="account"):
+            adapter.build_account_snapshot(account, mode)
+        with pytest.raises(LongbridgeConfigurationError, match="account"):
+            adapter.submit_order(CreateOrderRequest(
+                external_account_id=account, mode=mode, symbol="QQQ.US", side=OrderSide.BUY,
+                quantity=1, order_type=OrderType.LIMIT, limit_price=1,
+            ))
+        adapter._run_sdk_action.assert_not_called()
+    finally:
+        adapter.close()
+
+
+def test_wrong_provider_identity_is_not_accepted_as_a_trusted_snapshot():
+    adapter = build_adapter()
+    trade = Mock()
+    trade.account_balance.return_value = [SimpleNamespace(
+        account_no="fixture-other", currency="USD", net_assets=10000, buy_power=500, total_cash=500,
+    )]
+    trade.stock_positions.return_value = SimpleNamespace(channels=[])
+    adapter._load_sdk = Mock(return_value={"TradeContext": lambda _: trade, "QuoteContext": lambda _: Mock()})
+    adapter._build_config = Mock()
+    try:
+        with pytest.raises(LongbridgeIntegrationError, match="account"):
+            adapter.build_account_snapshot("LBPT10087357", ExecutionMode.PAPER)
+    finally:
+        adapter.close()
+
+
+def test_queued_mutation_cancelled_before_dispatch_is_not_unknown():
+    from stocks_tool.adapters.brokers.longbridge import LongbridgeOrderNotAcceptedError
+
+    adapter = build_adapter()
+    release = threading.Event()
+    occupied = adapter._executor.submit(release.wait, 5)
+    mutation = Mock()
+    try:
+        with pytest.raises(LongbridgeOrderNotAcceptedError, match="not started"):
+            adapter._run_sdk_action("submit order", mutation, mutation=True)
+        with pytest.raises(LongbridgeOrderNotAcceptedError):
+            adapter._run_sdk_action("submit order", mutation, mutation=True)
+        assert adapter.get_market_data_runtime_status().sdk_quarantine.pending_count == 0
+    finally:
+        release.set()
+        occupied.result(timeout=2)
+        adapter.close()
+    mutation.assert_not_called()
+
+
+@pytest.mark.parametrize("symbol,quantity,multiplier,expected,profit", [
+    ("QQQ270115C500000.US", 1, 100, "200", "80"),
+    ("QQQ270115C500000.US", -2, 100, "-400", "-160"),
+    ("QQQ270115C500000.US", 1, None, "200", "80"),
+    ("QQQ1270115C500000.US", 1, 25, "50", "20"),
+    ("F270115C15000.US", 1, 100, "200", "80"),
+    ("QQQ.US", 10, None, "20", "8"),
+])
+def test_account_position_values_are_in_cash_units(symbol, quantity, multiplier, expected, profit):
+    adapter = build_adapter()
+    try:
+        row = adapter._map_position_snapshot(
+            SimpleNamespace(symbol=symbol, quantity=quantity, cost_price="1.20"),
+            SimpleNamespace(last_done="2.00", contract_multiplier=multiplier),
+        )
+        assert row.market_value == Decimal(expected)
+        assert row.unrealized_pnl == Decimal(profit)
+        if multiplier:
+            assert Decimal(row.raw_payload["contract_multiplier"]) == multiplier
+    finally:
+        adapter.close()
+
+
+def test_unidentified_adjusted_multiplier_does_not_become_a_standard_contract():
+    adapter = build_adapter()
+    try:
+        with pytest.raises(LongbridgeIntegrationError, match="multiplier"):
+            adapter._map_position_snapshot(
+                SimpleNamespace(symbol="QQQ1270115C500000.US", quantity=1, cost_price="1"),
+                SimpleNamespace(last_done="2"),
+            )
+    finally:
+        adapter.close()

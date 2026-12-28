@@ -99,6 +99,7 @@ function initializeViewModules() {
     updateOrderTicketAvailability: () => ordersView?.updateOrderTicketAvailability(),
     updatePreOpenButtons,
   });
+  window.StocksToolAccountLoaderRuntime = accountLoader;
   bullPutView = window.StocksToolBullPutView?.createBullPutView({
     state,
     els,
@@ -292,6 +293,7 @@ function renderEmptyAccountState() {
   ordersView?.updateOrderTicketAvailability();
   updatePreOpenButtons();
   applyTradingSafetyState();
+  notifyWorkbenchAccountState("empty");
 }
 
 function renderAccountDataState({ errors, requiredFailures, optionalFailures }) {
@@ -322,6 +324,17 @@ function renderAccountDataState({ errors, requiredFailures, optionalFailures }) 
   }
   void requiredFailures;
   void optionalFailures;
+  notifyWorkbenchAccountState("loaded");
+}
+
+function notifyWorkbenchAccountState(reason) {
+  try {
+    window.dispatchEvent(new CustomEvent("stocks-tool:account-state", {
+      detail: { state, reason },
+    }));
+  } catch (_error) {
+    // The legacy dashboard remains usable when the enhanced surface is absent.
+  }
 }
 
 function wireEvents() {
@@ -694,6 +707,10 @@ function translateText(text, dictionary) {
   }
 
   const dynamicRules = [
+    [/^Loading account (.+)\.\.\.$/, "正在读取账户 $1..."],
+    [/^Account (.+) loaded\.$/, "账户 $1 已读取。"],
+    [/^Account loaded with auxiliary failures: (.+)\.$/, "账户已读取；以下辅助信息暂不可用：$1。"],
+    [/^Core account data is stale: (.+)\.$/, "核心账户数据已陈旧：$1。"],
     [/^Refreshing covered-call lifecycle for (.+)\.\.\.$/, "正在刷新 $1 的备兑看涨生命周期..."],
     [/^Covered-call lifecycle refreshed: (.+)\.$/, "备兑看涨生命周期已刷新：$1。"],
     [/^Live macro board refreshed (.+)\.$/, "实时宏观板已于 $1 刷新。"],
@@ -704,6 +721,9 @@ function translateText(text, dictionary) {
     [/^(.+) proxies \/ option overlays skipped$/, "$1 个代理 / 已跳过期权叠加层"],
     [/^(.+) proxies \/ (.+) puts \/ (.+) chain layers$/, "$1 个代理 / $2 个看跌快照 / $3 个期权链层"],
     [/^Syncing account (.+)\.\.\.$/, "正在同步账户 $1..."],
+    [/^Core account data is stale: (.+)\. Broker-writing actions are disabled\.$/, "核心账户数据已陈旧：$1。券商写操作已锁定。"],
+    [/^Core account data updated\. Auxiliary panels unavailable: (.+)\.$/, "核心账户数据已更新；辅助面板暂不可用：$1。"],
+    [/^Trading blocked: (.+) unresolved trading intent\(s\) require reconciliation\.$/, "交易已阻塞：$1 个订单意图需要核对。"],
     [/^Account (.+) synced\.$/, "账户 $1 已同步。"],
     [/^Syncing orders for (.+)\.\.\.$/, "正在同步 $1 的订单..."],
     [/^Orders for (.+) synced\.$/, "$1 的订单已同步。"],
@@ -821,7 +841,8 @@ function recordUnknownMutationLock(accountId, intent) {
     : [];
   state.unknownMutationLocks[accountId] = [
     intent,
-    ...current.filter((candidate) => candidate.id !== intent.id),
+    ...current.filter((candidate) => candidate.id !== intent.id &&
+      (!intent.idempotency_key || candidate.idempotency_key !== intent.idempotency_key)),
   ];
   if (state.selectedAccountId === accountId) {
     state.unresolvedTradingIntents = [
@@ -835,9 +856,12 @@ function clearOwnedUnknownMutationLock(accountId, actionKey, idempotencyKey) {
   if (!idempotencyKey) return;
   const locks = state.unknownMutationLocks?.[accountId];
   if (!Array.isArray(locks)) return;
-  state.unknownMutationLocks[accountId] = locks.filter(
-    (lock) => !(lock.idempotency_key === idempotencyKey && (!lock.action_key || lock.action_key === actionKey)),
-  );
+  const owned = new Set(locks.filter((lock) => lock.idempotency_key === idempotencyKey &&
+    (!lock.action_key || lock.action_key === actionKey)).map((lock) => lock.id));
+  state.unknownMutationLocks[accountId] = locks.filter((lock) => !owned.has(lock.id));
+  if (state.selectedAccountId === accountId) {
+    state.unresolvedTradingIntents = (state.unresolvedTradingIntents || []).filter((intent) => !owned.has(intent.id));
+  }
 }
 
 function evaluateCurrentTradingSafety(options = {}) {
@@ -955,6 +979,8 @@ async function runConfirmedBrokerMutation(
   state.pendingActionKeys.add(scopedActionKey);
   applyTradingSafetyState();
   let idempotencyKey = null;
+  // Runtime settings have no broker action ledger row.
+  const trackOutcome = actionKey !== "bull-put-controls";
   try {
     setActionStatus(statusElement, "Review the paper action confirmation.", "warning");
     const confirmed = await showTradeConfirmation(confirmation);
@@ -986,19 +1012,21 @@ async function runConfirmedBrokerMutation(
       return { executed: false, blocked: true, contextChanged: true };
     }
 
-    idempotencyKey = getOrCreateIdempotencyKey(actionKey, requestSignature, accountId, mode);
+    idempotencyKey = getOrCreateIdempotencyKey(actionKey, requestSignature, accountId, mode, trackOutcome);
     const result = await operation(idempotencyKey);
     clearOwnedUnknownMutationLock(accountId, actionKey, idempotencyKey);
-    clearIdempotencyKey(actionKey, accountId);
+    clearIdempotencyKey(actionKey, accountId, idempotencyKey);
     if (!mutationContextIsCurrent(accountId, accountLoadGeneration)) {
       return { executed: false, discarded: true, result };
     }
     return { executed: true, result };
   } catch (error) {
-    if (error?.code === "order_outcome_unknown") {
-      const intentId = error.intentId || `${actionKey}:${idempotencyKey || "unknown"}`;
+    const uncertain = trackOutcome && idempotencyKey && !isTerminalMutationError(error);
+    if (uncertain) {
+      const intentId = error?.code === "order_outcome_unknown" ? error.intentId : null;
       recordUnknownMutationLock(accountId, {
-        id: intentId,
+        id: intentId || `pending-key:${idempotencyKey}`,
+        lookup_by_key: !intentId,
         state: "unknown",
         source: "broker-mutation-response",
         external_account_id: accountId,
@@ -1011,21 +1039,24 @@ async function runConfirmedBrokerMutation(
     if (!mutationContextIsCurrent(accountId, accountLoadGeneration)) {
       if (isTerminalMutationError(error)) {
         clearOwnedUnknownMutationLock(accountId, actionKey, idempotencyKey);
-        clearIdempotencyKey(actionKey, accountId);
+        clearIdempotencyKey(actionKey, accountId, idempotencyKey);
       }
       return { executed: false, discarded: true, error };
     }
-    if (error?.code === "order_outcome_unknown") {
-      const intentId = error.intentId || "unknown";
-      setActionStatus(
-        statusElement,
-        "Order outcome is unknown. Trading is locked pending reconciliation.",
-        "error"
-      );
+    if (uncertain) {
+      const recoveryMessage = state.language === "en"
+        ? "Order outcome is unknown. Refresh the account to verify the original action before trading."
+        : "订单结果尚未确认，已暂停交易。请刷新账户核对原操作，不要重新下单。";
+      const message = error?.code === "order_outcome_unknown" && error.message
+        ? error.message : recoveryMessage;
+      setActionStatus(statusElement, message, "error");
+      throw Object.assign(new Error(message, { cause: error }), {
+        code: "order_outcome_unknown", intentId: error?.intentId, status: error?.status,
+      });
     }
     if (isTerminalMutationError(error)) {
       clearOwnedUnknownMutationLock(accountId, actionKey, idempotencyKey);
-      clearIdempotencyKey(actionKey, accountId);
+      clearIdempotencyKey(actionKey, accountId, idempotencyKey);
     }
     throw error;
   } finally {
@@ -1107,7 +1138,7 @@ function persistUnknownMutationIntent({ accountId, mode, actionKey, requestSigna
   }
 }
 
-function getOrCreateIdempotencyKey(actionKey, requestSignature, accountId = state.selectedAccountId, mode = "paper") {
+function getOrCreateIdempotencyKey(actionKey, requestSignature, accountId = state.selectedAccountId, mode = "paper", outcomePending = false) {
   const storageKey = `${IDEMPOTENCY_STORAGE_PREFIX}${accountId}:${actionKey}`;
   let existing = null;
   try {
@@ -1139,9 +1170,9 @@ function getOrCreateIdempotencyKey(actionKey, requestSignature, accountId = stat
     if (existing.requestSignature !== requestSignature) {
       throw new Error("A previous request for this action is unresolved. Retry with the same inputs after reconciliation.");
     }
-    if (existing.accountId !== accountId || existing.mode !== mode || existing.actionKey !== actionKey) {
+    if (outcomePending || existing.accountId !== accountId || existing.mode !== mode || existing.actionKey !== actionKey) {
       try {
-        window.sessionStorage.setItem(storageKey, JSON.stringify({ ...existing, accountId, mode, actionKey }));
+        window.sessionStorage.setItem(storageKey, JSON.stringify({ ...existing, accountId, mode, actionKey, outcomePending }));
       } catch (error) {
         throw new Error(`Could not update the idempotency record; broker action blocked: ${error.message}`);
       }
@@ -1155,23 +1186,26 @@ function getOrCreateIdempotencyKey(actionKey, requestSignature, accountId = stat
   const safeAction = String(actionKey).toLowerCase().replace(/[^a-z0-9._:-]/g, "-").slice(0, 32);
   const key = `ui:${safeAction}:${randomId}`;
   try {
-    window.sessionStorage.setItem(storageKey, JSON.stringify({ key, requestSignature, accountId, mode, actionKey }));
+    window.sessionStorage.setItem(storageKey, JSON.stringify({ key, requestSignature, accountId, mode, actionKey, outcomePending }));
   } catch (error) {
     throw new Error(`Could not persist the idempotency key; broker action blocked: ${error.message}`);
   }
   return key;
 }
 
-function clearIdempotencyKey(actionKey, accountId = state.selectedAccountId) {
+function clearIdempotencyKey(actionKey, accountId, key) {
+  if (!key) return;
   try {
-    window.sessionStorage.removeItem(`${IDEMPOTENCY_STORAGE_PREFIX}${accountId}:${actionKey}`);
+    const storageKey = `${IDEMPOTENCY_STORAGE_PREFIX}${accountId}:${actionKey}`;
+    if (readIdempotencyRecord(storageKey)?.key === key) window.sessionStorage.removeItem(storageKey);
   } catch (error) {
     console.error(error);
   }
 }
 
 function isTerminalMutationError(error) {
-  return Number.isFinite(error?.status) && error.status >= 400 && error.status < 500 && error.code !== "order_outcome_unknown";
+  return Number.isFinite(error?.status) && error.status >= 400 && error.status < 500 &&
+    error.status !== 408 && !["order_outcome_unknown", "idempotency_conflict"].includes(error.code);
 }
 
 function renderPanelLoadStates(errors) {
@@ -1475,6 +1509,11 @@ async function syncAccount() {
     if (state.selectedAccountId !== accountId) return { discarded: true, error };
     console.error(error);
     await refreshAccountsSilently();
+    if (!mutationContextIsCurrent(accountId, accountLoadGeneration)) {
+      window.StocksToolWorkspace?.updateAccountContext(state.selectedAccountId || "--");
+      void refreshResearchContext();
+      return { discarded: true, error };
+    }
     setStatus(error.message || "Account sync failed.", "error");
     return { discarded: false, error };
   }
@@ -1498,6 +1537,11 @@ async function syncOrders() {
     if (state.selectedAccountId !== accountId) return { discarded: true, error };
     console.error(error);
     await refreshAccountsSilently();
+    if (!mutationContextIsCurrent(accountId, accountLoadGeneration)) {
+      window.StocksToolWorkspace?.updateAccountContext(state.selectedAccountId || "--");
+      void refreshResearchContext();
+      return { discarded: true, error };
+    }
     setStatus(error.message || "Order sync failed.", "error");
     return { discarded: false, error };
   }
@@ -3680,8 +3724,14 @@ function setStatus(message, tone = "") {
     message = `Required account data is stale. Broker-writing actions are disabled. ${message}`;
     tone = "error";
   }
+  if (document.body?.dataset.demo === "true") {
+    const translated = translateText(String(message || ""), TRANSLATIONS.zh || {});
+    if (translated) message = translated;
+    if (String(message).startsWith("Dashboard updated.")) message = "页面已更新。策略面板优先加载，宏观数据按需读取。";
+    if (String(message).includes("strategy lifecycle warning")) message = "有策略生命周期警告需要人工复核。";
+  }
   els.statusBanner.textContent = message;
-  els.statusBanner.className = "status-banner";
+  els.statusBanner.className = "status-banner topbar-status";
   if (tone) {
     els.statusBanner.classList.add(tone);
   }

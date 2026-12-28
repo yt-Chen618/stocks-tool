@@ -1,6 +1,6 @@
 # Strategy Lifecycle
 
-Last updated: 2026-10-02
+Last updated: 2026-12-28
 
 ## Purpose
 
@@ -36,6 +36,8 @@ Callers may include extra context such as linked order ids, broker order status,
 | Concurrent lifecycle worker | update succeeds only when the persisted `version` still matches | reload and re-evaluate after CAS conflict |
 | Multi-leg action | one parent trade-action intent owns each leg's child order intent | unknown child keeps the parent and account blocked |
 
+A monitor, manual recovery or later refresh can observe the final fill. All three paths post the close, daily realized amount before fees and one journal in a single version-checked transaction. The executable limit and the quote-based estimate are never substituted for missing actual fills. A closed spread with `bull_put_close_fill_evidence_missing` remains visible for manual action, with entry blocked, until refreshing its matching orders supplies the missing evidence. Historical terminal records are not automatically rebooked.
+
 ## Covered Call Invariants
 
 | Invariant | Expected State | Warning |
@@ -46,6 +48,8 @@ Callers may include extra context such as linked order ids, broker order status,
 | Pending roll buyback | buyback order exists before any new sell-to-open | duplicate-order prevention warning |
 | Pending roll open | buyback is filled and sell-to-open order exists or awaits explicit continuation | manual continuation warning |
 | Covered shares | working short-call orders and unresolved sell-call intents consume the same share capacity as filled calls | reject over-allocation before submit |
+
+A roll must identify an executed source in the same account and mode. The old contract and quantity must match. The source row serializes buybacks across close and roll proposals. A working or filled buyback reserves the source. A confirmed zero-fill cancellation can release it. A buyback requires an actual unreserved short call in current broker evidence. Expired approvals cannot start a roll, sell a new call or submit a replacement sell after a buyback. Refresh of an existing order and verified protective closing remain available.
 
 ## Zero-DTE Lottery Invariants
 

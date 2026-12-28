@@ -16,8 +16,18 @@ SLICE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "research_workstation",
         (
             "src/stocks_tool/api/routes/research.py",
+            "src/stocks_tool/api/routes/research_records.py",
+            "src/stocks_tool/application/services/research_records.py",
+            "src/stocks_tool/application/services/portfolio.py",
             "src/stocks_tool/api/routes/watchlists.py",
             "src/stocks_tool/application/services/research_workspace.py",
+        ),
+    ),
+    (
+        "offline_backtesting",
+        (
+            "src/stocks_tool/adapters/backtesting/",
+            "src/stocks_tool/application/services/backtesting.py",
         ),
     ),
     (
@@ -42,6 +52,9 @@ SLICE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "src/stocks_tool/adapters/brokers/",
             "src/stocks_tool/application/services/broker_gateway.py",
             "src/stocks_tool/api/routes/ops.py",
+            "src/stocks_tool/api/routes/health.py",
+            "src/stocks_tool/application/services/order_authorization.py",
+            "src/stocks_tool/application/services/risk.py",
             "src/stocks_tool/api/routes/orders.py",
             "src/stocks_tool/api/idempotency.py",
             "src/stocks_tool/core/config.py",

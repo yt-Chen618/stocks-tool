@@ -13,6 +13,7 @@ from stocks_tool.application.services.orders import (
 from stocks_tool.application.services.risk import RiskService
 from stocks_tool.core.config import Settings
 from stocks_tool.domain.enums import (
+    AccountSnapshotProvenance,
     AssetType,
     BrokerName,
     ExecutionMode,
@@ -72,6 +73,8 @@ def build_account_snapshot(
         id="snapshot-1",
         broker=BrokerName.LONGBRIDGE,
         account_id="LBPT10087357",
+        mode=ExecutionMode.PAPER,
+        provenance=AccountSnapshotProvenance.BROKER_SYNC,
         currency="USD",
         cash_balance=Decimal("25000"),
         net_liquidation=net_liquidation,
@@ -595,7 +598,7 @@ def build_service(
     order_service.has_unresolved_intents.return_value = False
     broker_accounts.get_by_external_account_id.return_value = build_broker_account()
     current_account_snapshot = account_snapshot or build_account_snapshot()
-    account_snapshots.list_account_snapshots.return_value = [current_account_snapshot]
+    account_snapshots.get_latest_account_snapshot.return_value = current_account_snapshot
     account_snapshots.create_account_snapshot.return_value = current_account_snapshot
     adapter.build_account_snapshot.return_value = current_account_snapshot
     order_service.reconcile_unresolved_intents.return_value = Mock(unresolved_intents=0)
@@ -725,14 +728,19 @@ def build_service(
     spreads.update_spread.side_effect = lambda spread, **kwargs: spread
     runtime_states = Mock()
     pre_open_runs = Mock()
-    runtime_store: dict[str, object] = {}
+    runtime_store: dict[tuple[str, str, str], object] = {}
     pre_open_store: dict[tuple[str, date, str], object] = {}
 
-    def get_runtime_state(*, external_account_id: str, strategy_id: str = "paper_bull_put_v1"):
-        return runtime_store.get((external_account_id, strategy_id))
+    def get_runtime_state(
+        *,
+        external_account_id: str,
+        mode: ExecutionMode,
+        strategy_id: str = "paper_bull_put_v1",
+    ):
+        return runtime_store.get((external_account_id, strategy_id, mode.value))
 
     def upsert_runtime_state(state):
-        runtime_store[(state.external_account_id, state.strategy_id)] = state
+        runtime_store[(state.external_account_id, state.strategy_id, state.mode.value)] = state
         return state
 
     runtime_states.get_runtime_state.side_effect = get_runtime_state
@@ -755,6 +763,14 @@ def build_service(
     )
     journal_service = Mock()
 
+    def settle_close(command):
+        row = command.spread
+        runtime = get_runtime_state(external_account_id=row.external_account_id, mode=row.mode)
+        upsert_runtime_state(command.apply_runtime(runtime))
+        journal_service.create_entry(command.journal)
+        return spreads.update_spread(row, expected_version=row.version)
+
+    spreads.settle_close.side_effect = settle_close
     settings = Settings(bull_put_strategy={"entry_kill_switch_active": False})
     service = BullPutStrategyService(
         settings=settings,
@@ -800,7 +816,7 @@ def build_option_order(
         time_in_force=TimeInForce.DAY,
         mode=ExecutionMode.PAPER,
         status=status,
-        executed_quantity=executed_quantity,
+        executed_quantity=1 if status == OrderStatus.FILLED else executed_quantity,
         limit_price=limit_price,
         option_contract=option_contract,
         raw_payload={
@@ -2891,7 +2907,7 @@ def test_recover_close_submits_replacement_after_canceled_short_close_order() ->
         "QQQ260619P470000.US": (Decimal("2.40"), Decimal("2.60")),
         "QQQ260619P467000.US": (Decimal("1.00"), Decimal("1.10")),
     }[symbol]
-    order_service.submit_order.side_effect = [
+    fills = [
         build_option_order(
             order_id="short-exit-replacement",
             symbol=spread.short_symbol,
@@ -2908,6 +2924,10 @@ def test_recover_close_submits_replacement_after_canceled_short_close_order() ->
         ),
     ]
 
+    fills[0].executed_price = Decimal("2.60")
+    fills[1].executed_price = Decimal("1.00")
+    order_service.submit_order.side_effect = fills
+    order_service.get_order.side_effect = {o.id: o for o in fills}.get
     recover_request = RecoverBullPutCloseRequest(
         external_account_id="LBPT10087357",
         confirm_paper_order=True,
@@ -2922,6 +2942,11 @@ def test_recover_close_submits_replacement_after_canceled_short_close_order() ->
     )
 
     assert result.status == SpreadStatus.CLOSED
+    assert Decimal(result.raw_payload["close"]["realized_pnl"]) == Decimal("-30.00")
+    assert result.raw_payload["journal"]["close_logged_at"]
+    assert service.runtime_states.get_runtime_state(
+        external_account_id=result.external_account_id, mode=result.mode,
+    ).daily_realized_pnl == Decimal("-30.00")
     assert result.short_exit_order_id == "short-exit-replacement"
     assert result.long_exit_order_id == "long-exit"
     assert order_service.submit_order.call_count == 2
@@ -3001,7 +3026,7 @@ def test_monitor_spread_closes_position_on_take_profit() -> None:
         "QQQ260619P467000.US": (Decimal("0.30"), Decimal("0.40")),
         "QQQ260619P464000.US": (Decimal("0.20"), Decimal("0.30")),
     }[symbol]
-    order_service.submit_order.side_effect = [
+    actual_fills = [
         build_option_order(
             order_id="short-exit",
             symbol="QQQ260619P470000.US",
@@ -3018,6 +3043,13 @@ def test_monitor_spread_closes_position_on_take_profit() -> None:
         ),
     ]
 
+    actual_fills[0].executed_price = Decimal("0.80")
+    actual_fills[1].executed_price = Decimal("0.10")
+    for order in actual_fills:
+        order.executed_quantity = 1
+    order_service.submit_order.side_effect = actual_fills
+    order_service.get_order.side_effect = {o.id: o for o in actual_fills}.get
+
     monitor_as_of = datetime(2026, 5, 23, 14, 45, tzinfo=timezone.utc)
     result = service.monitor_spread(
         "spread-1",
@@ -3032,6 +3064,10 @@ def test_monitor_spread_closes_position_on_take_profit() -> None:
     assert result.spread.long_exit_order_id == "long-exit"
     assert result.estimated_exit_debit == Decimal("0.50")
     assert result.estimated_pnl == Decimal("80.00")
+    assert Decimal(result.spread.raw_payload["close"]["realized_pnl"]) == Decimal("60.00")
+    assert service.runtime_states.get_runtime_state(
+        external_account_id=result.spread.external_account_id, mode=result.spread.mode,
+    ).daily_realized_pnl == Decimal("60.00")
     assert all(
         call_args.kwargs["action_context"].entity_id == "spread-1"
         for call_args in order_service.submit_order.call_args_list
@@ -3110,3 +3146,55 @@ def test_monitor_spread_leaves_residual_long_when_long_exit_does_not_fill() -> N
     assert result.spread.status == SpreadStatus.EXIT_PENDING_LONG
     assert result.spread.short_exit_order_id == "short-exit"
     assert result.spread.long_exit_order_id == "long-exit"
+
+
+def test_preview_spread_blocks_non_usd_evidence():
+    current = build_account_snapshot().model_copy(update={"currency": "HKD"})
+    service, _, _, _ = build_service(account_snapshot=current)
+    result = service.preview_spread(
+        external_account_id="LBPT10087357", symbol="QQQ.US", mode=ExecutionMode.PAPER,
+        as_of=datetime(2026, 5, 22, 14, 45, tzinfo=timezone.utc),
+    )
+    assert not result.eligible
+    assert any("USD" in reason for reason in result.reasons)
+
+
+def test_delayed_close_waits_for_prices_and_books_once_on_refresh():
+    service, _, spreads, order_service = build_service()
+    spread = build_open_spread(status=SpreadStatus.EXIT_PENDING_LONG).model_copy(update={
+        "short_exit_order_id": "short-exit", "long_exit_order_id": "long-exit",
+    })
+    store = [spread]
+    spreads.get_spread.side_effect = lambda _: store[0]
+
+    def update(row, **kwargs):
+        store[0] = row
+        return row
+
+    spreads.update_spread.side_effect = update
+    legs = {
+        "short-exit": build_option_order(
+            order_id="short-exit", symbol=spread.short_symbol,
+            side=OrderSide.BUY, status=OrderStatus.FILLED, limit_price=Decimal("1.00"),
+        ),
+        "long-exit": build_option_order(
+            order_id="long-exit", symbol=spread.long_symbol,
+            side=OrderSide.SELL, status=OrderStatus.FILLED, limit_price=None,
+        ),
+    }
+    order_service.refresh_order.side_effect = legs.get
+    order_service.get_order.side_effect = legs.get
+    pending = service.refresh_spread(spread.id)
+    assert pending.status == SpreadStatus.CLOSED
+    assert pending.manual_action_required
+    assert pending.raw_payload["close"]["realized_pnl"] is None
+    legs["long-exit"].executed_price = Decimal("0.40")
+    settled = service.refresh_spread(spread.id)
+    assert not settled.manual_action_required
+    assert Decimal(settled.raw_payload["close"]["realized_pnl"]) == Decimal("70")
+    service.refresh_spread(spread.id)
+    assert service.runtime_states.get_runtime_state(
+        external_account_id=spread.external_account_id, mode=spread.mode,
+    ).daily_realized_pnl == Decimal("70")
+    assert service.journal_service.create_entry.call_count == 1
+    order_service.submit_order.assert_not_called()

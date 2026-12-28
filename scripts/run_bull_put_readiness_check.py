@@ -79,6 +79,10 @@ def main() -> None:
                     summary=summarize(readiness),
                     payload={
                         "health": health,
+                        "account_id": args.account_id,
+                        "broker_order_submit_allowed": False,
+                        "local_repair_executed": False,
+                        "destructive_actions_executed": False,
                         "readiness": readiness,
                     },
                 ),

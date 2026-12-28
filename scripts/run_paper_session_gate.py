@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
+import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from regression_common import build_report, emit_report
+from regression_common import build_report, emit_report, run_bounded_process
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
@@ -150,10 +152,85 @@ def child_command(
     raise ValueError(f"Unsupported paper session workflow: {workflow}")
 
 
-def load_report(path: Path, stdout: str) -> dict[str, Any]:
-    if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
-    return json.loads(stdout)
+REPORT_WORKFLOWS = {
+    "unattended-status": "unattended-paper-status",
+    "bull-put-real-paper": "bull-put-real-paper-smoke",
+    "bull-put-readiness": "bull-put-readiness-check",
+}
+
+
+def load_report(
+    path: Path, *, workflow: str, account_id: str, base_url: str, session_run_id: str,
+    started_at: datetime,
+) -> dict[str, Any]:
+    if not path.is_file() or path.is_symlink():
+        raise ValueError("Missing child evidence.")
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict) or not isinstance(report.get("payload"), dict):
+        raise ValueError("Invalid child evidence envelope.")
+    expected_mode = "dry-run" if workflow == "bull-put-real-paper" else "paper"
+    expected = {
+        "workflow": REPORT_WORKFLOWS.get(workflow, workflow),
+        "paper_session_run_id": session_run_id, "mode": expected_mode, "target": base_url,
+    }
+    for name, value in expected.items():
+        if report.get(name) != value:
+            raise ValueError(f"Child evidence {name} mismatch.")
+    generated = datetime.fromisoformat(str(report.get("generated_at", "")))
+    if not generated.tzinfo or not started_at <= generated <= datetime.now(timezone.utc):
+        raise ValueError("Child evidence is outside the current execution window.")
+    payload = report["payload"]
+    if payload.get("account_id") != account_id:
+        raise ValueError("Child evidence account mismatch.")
+    if report.get("status") not in {"passed", "warning", "failed"}:
+        raise ValueError("Missing or invalid child status.")
+    if report["status"] != "failed":
+        validate_workflow_evidence(workflow, payload, account_id)
+    return report
+
+
+def validate_workflow_evidence(workflow: str, payload: dict[str, Any], account_id: str) -> None:
+    if workflow == "consistency-report":
+        checks = payload.get("consistency")
+        valid = (
+            isinstance(checks, dict) and checks.get("status") in {"pass", "warn"}
+            and type(checks.get("check_count")) is int and checks["check_count"] > 0
+            and checks.get("coverage_complete", True) is True
+            and checks.get("external_account_id", account_id) == account_id
+            and checks.get("mode", "paper") == "paper"
+        )
+    elif workflow == "unattended-status":
+        summary = payload.get("strategy_loop_summary")
+        valid = (
+            isinstance(summary, dict) and summary.get("account_id") == account_id
+            and summary.get("mode") == "paper" and bool(payload.get("strategy_loop_checks"))
+        )
+    elif workflow == "bull-put-readiness":
+        readiness = payload.get("readiness")
+        valid = (
+            isinstance(readiness, dict) and readiness.get("external_account_id") == account_id
+            and readiness.get("mode") == "paper" and isinstance(readiness.get("ready"), bool)
+        )
+    elif workflow == "bull-put-real-paper":
+        previews = payload.get("previews")
+        valid = isinstance(previews, list) and bool(previews) and all(
+            isinstance(row, dict) and row.get("symbol") and isinstance(row.get("eligible"), bool)
+            for row in previews
+        )
+    elif workflow == "zero-dte-lottery-drill":
+        valid = (
+            isinstance(payload.get("preview_eligible"), bool)
+            and payload.get("broker_order_submit_attempted") is False
+        )
+    elif workflow == "bull-put-recovery-drill":
+        items = payload.get("items")
+        valid = isinstance(items, list) and len(items) == payload.get("inspected_spread_count")
+    elif workflow == "audit-export":
+        valid = type(payload.get("event_count")) is int and payload["event_count"] >= 0
+    else:
+        valid = False
+    if not valid:
+        raise ValueError(f"Missing or invalid {workflow} evidence.")
 
 
 def compact_child_report(report: dict[str, Any]) -> dict[str, Any]:
@@ -189,35 +266,35 @@ def compact_child_report(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def run_child(command: list[str], output_path: Path, timeout_seconds: float) -> dict[str, Any]:
+def run_child(
+    command: list[str], output_path: Path, timeout_seconds: float, *,
+    workflow: str, account_id: str, base_url: str, session_run_id: str,
+) -> dict[str, Any]:
     started = time.monotonic()
-    completed = subprocess.run(
-        command,
-        cwd=ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_seconds,
-    )
-    duration_seconds = round(time.monotonic() - started, 3)
+    started_at = datetime.now(timezone.utc).replace(microsecond=0)
     child = {
-        "command": command,
-        "returncode": completed.returncode,
-        "report_path": str(output_path),
-        "duration_seconds": duration_seconds,
+        "command": command, "report_path": str(output_path), "status": "failed",
+        "paper_session_run_id": session_run_id, "returncode": None,
     }
+    if output_path.exists() or output_path.is_symlink():
+        child["error"] = "Evidence path was already in use."
+        return child
+    completed = run_bounded_process(
+        command, cwd=ROOT, timeout_seconds=timeout_seconds,
+        env={**os.environ, "STOCKS_TOOL_PAPER_SESSION_RUN_ID": session_run_id},
+    )
+    child["duration_seconds"] = round(time.monotonic() - started, 3)
+    child["returncode"] = completed.returncode
     try:
-        report = load_report(output_path, completed.stdout)
-        child.update(compact_child_report(report))
-    except Exception as error:
-        child["parse_error"] = str(error)
-        child["stdout_tail"] = completed.stdout[-500:]
-        child["stderr_tail"] = completed.stderr[-500:]
-    if completed.returncode != 0:
+        child.update(compact_child_report(load_report(
+            output_path, workflow=workflow, account_id=account_id, base_url=base_url,
+            session_run_id=session_run_id, started_at=started_at,
+        )))
+    except (OSError, ValueError, TypeError) as error:
+        child["error"] = child["parse_error"] = str(error)
+    if completed.returncode != 0 or completed.status != "completed":
         child["status"] = "failed"
-        child["error"] = completed.stderr.strip() or completed.stdout.strip() or f"exit {completed.returncode}"
+        child["error"] = child.get("error") or f"Child process {completed.status}, exit {completed.returncode}"
     return child
 
 
@@ -236,6 +313,17 @@ def strict_violations(children: list[dict[str, Any]]) -> list[str]:
         violations.append("missing consistency-report child workflow")
     for child in children:
         name = child.get("name")
+        if child.get("status") not in {"passed", "warning"} or child.get("parse_error"):
+            violations.append(f"{name} has no successful current report")
+        for flag in ("broker_order_submit_allowed", "local_repair_executed", "destructive_actions_executed"):
+            if type(child.get(flag)) is not bool:
+                violations.append(f"{name} missing {flag} evidence")
+        if name == "bull-put-recovery-drill" and child.get("post_endpoint_called") is not False:
+            violations.append("recovery drill did not prove read-only execution")
+        if name == "zero-dte-lottery-drill" and (
+            child.get("force_scan_called") is not False or child.get("scan_executed") is not False
+        ):
+            violations.append("Zero-DTE drill did not prove preview-only execution")
         if child.get("broker_order_submit_allowed") is True:
             violations.append(f"{name} reported broker_order_submit_allowed=true")
         if child.get("local_repair_executed") is True:
@@ -247,8 +335,9 @@ def strict_violations(children: list[dict[str, Any]]) -> list[str]:
 
 def main() -> None:
     args = parse_args()
-    evidence_dir = Path(args.evidence_dir)
-    evidence_dir.mkdir(parents=True, exist_ok=True)
+    session_run_id = uuid4().hex
+    evidence_dir = Path(args.evidence_dir).resolve() / session_run_id
+    evidence_dir.mkdir(parents=True, exist_ok=False)
     children: list[dict[str, Any]] = []
     failed = False
     for session_name, workflow in workflows_for_session(args.session):
@@ -261,7 +350,11 @@ def main() -> None:
             timeout_seconds=args.timeout_seconds,
             output_path=output_path,
         )
-        child = run_child(command, output_path, timeout_seconds=args.timeout_seconds + 30)
+        child = run_child(
+            command, output_path, timeout_seconds=args.timeout_seconds + 30,
+            workflow=workflow, account_id=args.account_id, base_url=args.base_url.rstrip("/"),
+            session_run_id=session_run_id,
+        )
         child["session"] = session_name
         child["name"] = workflow
         children.append(child)
@@ -291,6 +384,7 @@ def main() -> None:
             ),
             payload={
                 "manifest_schema_version": "paper_session_gate_v2",
+                "run_id": session_run_id,
                 "account_id": args.account_id,
                 "session": args.session,
                 "strict": args.strict,

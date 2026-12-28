@@ -1,4 +1,6 @@
-from sqlalchemy import select
+from datetime import datetime, timezone
+
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from stocks_tool.db.models import BrokerAccountRecord, PreOpenAssessmentRunRecord
@@ -55,6 +57,36 @@ class SQLAlchemyPreOpenAssessmentRunRepository(PreOpenAssessmentRunRepository):
         records = self.session.execute(query).scalars().all()
         return [self._to_domain(record) for record in records]
 
+    def timeline_runs(
+        self, *, external_account_id: str, start: datetime, end: datetime,
+        symbols: list[str], cursor_at: datetime | None, cursor_id: str | None, limit: int,
+    ) -> list[PreOpenAssessmentRun]:
+        model = PreOpenAssessmentRunRecord
+        query = select(model).where(
+            model.external_account_id == external_account_id, model.analyzed_at.between(start, end),
+        )
+        if cursor_at is not None:
+            # At a tied timestamp, all market events sort before pre-open rows.
+            after = model.analyzed_at >= cursor_at if cursor_id is None else or_(
+                model.analyzed_at > cursor_at,
+                and_(model.analyzed_at == cursor_at, model.id > cursor_id),
+            )
+            query = query.where(after)
+        if symbols:
+            data = model.assessment_payload
+            if self.session.get_bind().dialect.name == "sqlite":
+                signals = func.json_each(data, "$.signals").table_valued("value")
+                symbol = func.json_extract(signals.c.value, "$.symbol")
+            else:
+                signals = func.jsonb_array_elements(data["signals"]).table_valued("value")
+                symbol = func.jsonb_extract_path_text(signals.c.value, "symbol")
+            query = query.where(or_(
+                func.upper(data["preferred_vehicle"].as_string()).in_(symbols),
+                exists(select(1).select_from(signals).where(func.upper(symbol).in_(symbols))),
+            ))
+        rows = self.session.scalars(query.order_by(model.analyzed_at, model.id).limit(limit))
+        return [self._to_domain(record) for record in rows]
+
     def upsert_run(
         self,
         run: PreOpenAssessmentRun,
@@ -90,6 +122,10 @@ class SQLAlchemyPreOpenAssessmentRunRepository(PreOpenAssessmentRunRepository):
         record.strategy_id = run.strategy_id
         record.external_account_id = run.external_account_id
         record.target_session_date = run.target_session_date
+        analyzed = run.assessment.analyzed_at
+        record.analyzed_at = (
+            analyzed.astimezone(timezone.utc) if analyzed.tzinfo else analyzed.replace(tzinfo=timezone.utc)
+        )
         record.assessment_payload = run.assessment.model_dump(mode="json")
         record.checkpoints_payload = [checkpoint.model_dump(mode="json") for checkpoint in run.checkpoints]
         record.review_status = run.review_status

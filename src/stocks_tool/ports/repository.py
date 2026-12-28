@@ -2,7 +2,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterator
 from datetime import date, datetime
 
+from stocks_tool.domain.bull_put_settlement import BullPutSettlement
 from stocks_tool.domain.enums import (
+    AccountSnapshotProvenance,
     BrokerName,
     ExecutionMode,
     JournalEntryType,
@@ -117,6 +119,13 @@ class MarketEventRepository(ABC):
     def create_event(self, request: CreateMarketEventRequest) -> MarketEvent:
         raise NotImplementedError
 
+    def create_event_if_absent(
+        self,
+        request: CreateMarketEventRequest,
+    ) -> tuple[MarketEvent, bool]:
+        """Create an event atomically when the repository supports dedupe."""
+        return self.create_event(request), True
+
     @abstractmethod
     def list_events(
         self,
@@ -174,20 +183,31 @@ class BrokerAccountRepository(ABC):
 
 class AccountSnapshotRepository(ABC):
     @abstractmethod
-    def create_account_snapshot(self, snapshot: AccountSnapshot) -> AccountSnapshot:
+    def create_account_snapshot(
+        self,
+        snapshot: AccountSnapshot,
+        *,
+        provenance: AccountSnapshotProvenance,
+    ) -> AccountSnapshot:
         raise NotImplementedError
 
     @abstractmethod
     def get_latest_account_snapshot(
         self,
+        *,
         external_account_id: str,
+        mode: ExecutionMode,
+        trusted_only: bool,
     ) -> AccountSnapshot | None:
         raise NotImplementedError
 
     @abstractmethod
     def list_account_snapshots(
         self,
+        *,
         external_account_id: str | None = None,
+        mode: ExecutionMode | None = None,
+        trusted_only: bool = False,
     ) -> list[AccountSnapshot]:
         raise NotImplementedError
 
@@ -237,6 +257,13 @@ class OrderRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def iter_reservation_orders(
+        self, *, external_account_id: str, mode: ExecutionMode, since: datetime,
+    ) -> Iterator[tuple[Order, datetime]]:
+        """Working orders and recent fills, with their last exposure change time."""
+        raise NotImplementedError
+
+    @abstractmethod
     def list_orders_page(
         self,
         *,
@@ -279,6 +306,8 @@ class ExecutionRepository(ABC):
         self,
         external_account_id: str | None = None,
         order_id: str | None = None,
+        *,
+        mode: ExecutionMode | None = None,
     ) -> list[Execution]:
         raise NotImplementedError
 
@@ -288,6 +317,7 @@ class ExecutionRepository(ABC):
         *,
         external_account_id: str | None = None,
         order_id: str | None = None,
+        mode: ExecutionMode | None = None,
         limit: int = 50,
         cursor: str | None = None,
     ) -> CursorPage[Execution]:
@@ -310,6 +340,8 @@ class JournalRepository(ABC):
         order_id: str | None = None,
         trade_plan_id: str | None = None,
         entry_type: JournalEntryType | None = None,
+        *,
+        mode: ExecutionMode | None = None,
     ) -> list[JournalEntry]:
         raise NotImplementedError
 
@@ -321,6 +353,7 @@ class JournalRepository(ABC):
         order_id: str | None = None,
         trade_plan_id: str | None = None,
         entry_type: JournalEntryType | None = None,
+        mode: ExecutionMode | None = None,
         limit: int = 50,
         cursor: str | None = None,
     ) -> CursorPage[JournalEntry]:
@@ -370,6 +403,46 @@ class BullPutSpreadRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def count_spreads(
+        self,
+        *,
+        external_account_id: str,
+        mode: ExecutionMode,
+        statuses: Collection[SpreadStatus] | None = None,
+        underlying_symbol: str | None = None,
+        underlying_symbols: Collection[str] | None = None,
+        manual_action_required: bool | None = None,
+        closed_since: datetime | None = None,
+        entry_attempt_start: datetime | None = None,
+        entry_attempt_end: datetime | None = None,
+    ) -> int:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_oldest_closed_at(
+        self,
+        *,
+        external_account_id: str,
+        mode: ExecutionMode,
+    ) -> datetime | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_closed_spreads_since(
+        self,
+        *,
+        external_account_id: str,
+        mode: ExecutionMode,
+        closed_since: datetime,
+    ) -> list[BullPutSpread]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def settle_close(self, settlement: BullPutSettlement) -> BullPutSpread:
+        """Commit the versioned close, daily accounting and journal together."""
+        raise NotImplementedError
+
+    @abstractmethod
     def update_spread(
         self,
         spread: BullPutSpread,
@@ -385,6 +458,7 @@ class BullPutStrategyRuntimeRepository(ABC):
         self,
         *,
         external_account_id: str,
+        mode: ExecutionMode,
         strategy_id: str = "paper_bull_put_v1",
     ) -> BullPutStrategyRuntimeState | None:
         raise NotImplementedError
@@ -394,6 +468,7 @@ class BullPutStrategyRuntimeRepository(ABC):
         self,
         *,
         external_account_id: str,
+        mode: ExecutionMode,
         strategy_id: str = "paper_bull_put_v1",
     ) -> BullPutStrategyRuntimeState | None:
         raise NotImplementedError
@@ -431,6 +506,13 @@ class PreOpenAssessmentRunRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def timeline_runs(
+        self, *, external_account_id: str, start: datetime, end: datetime,
+        symbols: list[str], cursor_at: datetime | None, cursor_id: str | None, limit: int,
+    ) -> list[PreOpenAssessmentRun]:
+        raise NotImplementedError
+
+    @abstractmethod
     def upsert_run(
         self,
         run: PreOpenAssessmentRun,
@@ -440,7 +522,9 @@ class PreOpenAssessmentRunRepository(ABC):
 
 class SchedulerJobRunRepository(ABC):
     @abstractmethod
-    def create_run(self, run: SchedulerJobRun, *, update_task_state: bool = True) -> SchedulerJobRun:
+    def create_run(
+        self, run: SchedulerJobRun, *, update_task_state: bool = True, lease_owner: str | None = None,
+    ) -> SchedulerJobRun:
         raise NotImplementedError
 
     @abstractmethod
@@ -485,6 +569,13 @@ class SchedulerTaskStateRepository(ABC):
         lease_expires_at: datetime,
         now: datetime,
     ) -> SchedulerTaskState:
+        raise NotImplementedError
+
+    @abstractmethod
+    def renew_lease(
+        self, *, external_account_id: str, job_key: str, lease_owner: str,
+        now: datetime, lease_expires_at: datetime,
+    ) -> bool:
         raise NotImplementedError
 
     @abstractmethod
@@ -740,6 +831,7 @@ class StrategyExperimentRepository(ABC):
         *,
         external_account_id: str | None = None,
         source: str | None = None,
+        mode: ExecutionMode | None = None,
         limit: int = 20,
     ) -> list[StrategyAdvisorRun]:
         raise NotImplementedError

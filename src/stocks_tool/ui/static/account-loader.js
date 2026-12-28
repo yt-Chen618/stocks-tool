@@ -71,16 +71,19 @@
           const recordAccount = record?.accountId || signatureAccount(record?.requestSignature);
           if (scoped && recordAccount && recordAccount !== accountId) continue;
           if (!scoped && recordAccount && recordAccount !== accountId) continue;
+          const byKey = record?.outcomePending === true && !record.intentId &&
+            typeof record.key === "string" && Boolean(record.key);
           if (
-            typeof record?.intentId !== "string" ||
-            !record.intentId ||
+            (!byKey && (typeof record?.intentId !== "string" || !record.intentId)) ||
             recordAccount !== accountId ||
             record.mode !== "paper" ||
             typeof (record.actionKey || actionKey) !== "string" ||
             !(record.actionKey || actionKey)
           ) continue;
-          byId.set(record.intentId, {
-            id: record.intentId,
+          const lockId = byKey ? `pending-key:${record.key}` : record.intentId;
+          byId.set(lockId, {
+            id: lockId,
+            lookup_by_key: byKey,
             state: "unknown",
             source: "session-rehydrated",
             external_account_id: accountId,
@@ -106,27 +109,47 @@
       for (const lock of locks) {
         if (!isCurrentScope(accountId, loadGeneration)) return { discarded: true, cleared: [] };
         let terminal = false;
-        for (const path of ["/ops/trading-intents", "/ops/trade-actions"]) {
+        if (lock.lookup_by_key) {
           try {
-            const detail = await fetchJson(`${path}/${encodeURIComponent(lock.id)}`);
-            if (
-              detail?.id === lock.id &&
-              detail.external_account_id === accountId &&
-              detail.mode === lock.mode &&
-              TERMINAL_UNKNOWN_STATES.has(detail.state)
-            ) {
-              terminal = true;
-              break;
+            const params = new URLSearchParams({ external_account_id: accountId, mode: lock.mode });
+            const detail = await fetchJson(`/ops/trade-action-status?${params}`, {
+              headers: { "Idempotency-Key": lock.idempotency_key },
+              cache: "no-store", timeoutMs: 10000,
+            });
+            terminal = Boolean(detail?.id && detail.external_account_id === accountId &&
+              detail.mode === lock.mode && detail.idempotency_key === lock.idempotency_key &&
+              TERMINAL_UNKNOWN_STATES.has(detail.state));
+          } catch (_error) {
+            // Missing, offline and stale responses cannot disprove dispatch.
+          }
+        } else {
+          for (const path of ["/ops/trading-intents", "/ops/trade-actions"]) {
+            try {
+              const detail = await fetchJson(`${path}/${encodeURIComponent(lock.id)}`);
+              if (
+                detail?.id === lock.id &&
+                detail.external_account_id === accountId &&
+                detail.mode === lock.mode &&
+                TERMINAL_UNKNOWN_STATES.has(detail.state)
+              ) {
+                terminal = true;
+                break;
+              }
+              if (detail?.id === lock.id) break;
+            } catch (error) {
+              if (error?.status !== 404) break;
             }
-            if (detail?.id === lock.id) break;
-          } catch (error) {
-            if (error?.status !== 404) break;
           }
         }
+        if (!isCurrentScope(accountId, loadGeneration)) return { discarded: true, cleared: [] };
         if (terminal) cleared.push(lock.id);
         if (terminal && lock.action_key) {
           try {
-            window.sessionStorage.removeItem(`stocks-tool-idempotency:${accountId}:${lock.action_key}`);
+            const storageKey = `stocks-tool-idempotency:${accountId}:${lock.action_key}`;
+            const raw = window.sessionStorage.getItem?.(storageKey);
+            if (!raw || !lock.idempotency_key || JSON.parse(raw)?.key === lock.idempotency_key) {
+              window.sessionStorage.removeItem(storageKey);
+            }
           } catch (_error) {
             // Preserve the terminal evidence even when browser storage is unavailable.
           }
@@ -223,6 +246,8 @@
         limit: String(ACTIVITY_PAGE_SIZE),
       });
       if (kind === "orders") {
+        params.set("mode", "paper");
+      } else {
         params.set("mode", "paper");
       }
       if (cursor) {
@@ -474,8 +499,8 @@
         request = (async () => {
           const results = await Promise.allSettled([
             fetchJson(`/orders/${encodeURIComponent(orderId)}`),
-            fetchJson(`/executions/paged?external_account_id=${encodeURIComponent(accountId)}&order_id=${encodeURIComponent(orderId)}&limit=${ACTIVITY_PAGE_SIZE}`),
-            fetchJson(`/journals/paged?external_account_id=${encodeURIComponent(accountId)}&order_id=${encodeURIComponent(orderId)}&limit=${ACTIVITY_PAGE_SIZE}`),
+            fetchJson(`/executions/paged?external_account_id=${encodeURIComponent(accountId)}&mode=paper&order_id=${encodeURIComponent(orderId)}&limit=${ACTIVITY_PAGE_SIZE}`),
+            fetchJson(`/journals/paged?external_account_id=${encodeURIComponent(accountId)}&mode=paper&order_id=${encodeURIComponent(orderId)}&limit=${ACTIVITY_PAGE_SIZE}`),
           ]);
           const failures = [];
           let order = null;
@@ -590,6 +615,7 @@
       state.recoverCloseEligibility = {};
       state.latestSnapshot = null;
       state.selectedOrderId = "";
+      state.selectedOrderDetailOrderId = "";
       state.selectedOrderDetail = null;
       state.selectedOrderDetailError = null;
       state.selectedOrderExecutions = [];
@@ -719,24 +745,9 @@
       const selectedAccountId = state.selectedAccountId;
       selectedOrderDetailRequestCache.clear();
       const accountChanged = Boolean(state.accountContextId && state.accountContextId !== selectedAccountId);
-      if (accountChanged) {
-        state.selectedOrderId = "";
-        state.selectedOrderDetailOrderId = "";
-        state.selectedOrderDetail = null;
-        state.selectedOrderDetailError = null;
-        state.orders = [];
-        state.runtime = null;
-        state.latestSnapshot = null;
-        state.operatorStatus = null;
-        state.strategyExperiment = { ...EMPTY_EXPERIMENT };
-        state.coveredCallActivity = { ...EMPTY_COVERED_CALL };
-        state.advisorRuns = [];
-        state.marketEvents = [];
-        state.executions = [];
-        state.journals = [];
-        state.preOpenRuns = [];
-        state.zeroDteLotteryRuntime = null;
-      }
+      // Clear rendered data synchronously on scope changes. Waiting for
+      // the new fetch leaves old signed-in account evidence on screen.
+      if (accountChanged) resetSelectedAccountState();
       state.accountContextId = selectedAccountId;
       rehydrateUnknownMutationLocks(selectedAccountId);
       const previousOrder = state.orders.find((order) => order.id === state.selectedOrderId) || null;
@@ -745,7 +756,6 @@
         executions: emptyActivityPage(),
         journals: emptyActivityPage(),
       };
-      if (accountChanged) state.spreads = [];
       state.recoverCloseEligibility = {};
       state.unresolvedTradingIntents = [];
       if (state.bullPutLastActionDetail?.accountId !== selectedAccountId) {
@@ -859,12 +869,19 @@
       return finalResult;
     }
 
+    let accountListRequest = 0;
+
     async function refreshAccounts() {
+      const request = ++accountListRequest;
+      const generation = state.accountLoadGeneration;
+      const current = () => request === accountListRequest && generation === state.accountLoadGeneration;
       try {
         const accounts = await fetchJson("/broker-accounts");
+        if (!current()) return;
         state.accountListHealthy = true;
         applyAccounts(accounts);
       } catch (error) {
+        if (!current()) return;
         state.accountListHealthy = false;
         state.coreDataHealthy = false;
         state.coreLoadFailures = ["Broker accounts"];
@@ -877,19 +894,55 @@
     }
 
     async function refreshAccountsSilently() {
+      const previous = state.selectedAccountId;
       try {
         await refreshAccounts();
+        if (previous !== state.selectedAccountId && state.accountContextId !== state.selectedAccountId) {
+          await loadAccountData();
+        }
       } catch (error) {
         console.error(error);
       }
     }
 
+    async function loadWorkspaceReads(requestSpecs, { accountId = state.selectedAccountId, loadGeneration = state.accountLoadGeneration } = {}) {
+      if (!accountId || !Array.isArray(requestSpecs) || !requestSpecs.length) {
+        return { discarded: false, values: {}, errors: {}, accountId, loadGeneration };
+      }
+      const settled = await Promise.allSettled(
+        requestSpecs.map((spec) => fetchJson(typeof spec === "string" ? spec : spec.url, typeof spec === "string" ? undefined : spec.options)),
+      );
+      if (!isCurrentScope(accountId, loadGeneration)) {
+        return { discarded: true, values: {}, errors: {}, accountId, loadGeneration };
+      }
+      const values = {};
+      const errors = {};
+      const errorObjects = {};
+      settled.forEach((result, index) => {
+        const spec = requestSpecs[index];
+        const key = typeof spec === "string" ? String(index) : spec.key || String(index);
+        if (result.status === "fulfilled") values[key] = result.value;
+        else {
+          errors[key] = result.reason?.message || "Request failed.";
+          errorObjects[key] = result.reason;
+        }
+      });
+      return { discarded: false, values, errors, errorObjects, accountId, loadGeneration };
+    }
+
     function applyAccounts(accounts) {
+      const previous = state.selectedAccountId;
       state.accounts = Array.isArray(accounts) ? accounts : [];
       if (!state.selectedAccountId && state.accounts.length > 0) {
         state.selectedAccountId = state.accounts[0].external_account_id;
       } else if (state.accounts.every((account) => account.external_account_id !== state.selectedAccountId)) {
         state.selectedAccountId = state.accounts[0]?.external_account_id || "";
+      }
+      if (previous && previous !== state.selectedAccountId) {
+        ++state.accountLoadGeneration;
+        selectedOrderDetailRequestCache.clear();
+        resetSelectedAccountState();
+        applyTradingSafetyState?.();
       }
       renderAccountOptions?.();
       updateSyncButtons?.();
@@ -912,6 +965,7 @@
       ensureSelectedOrderDetail,
       refreshAccounts,
       refreshAccountsSilently,
+      loadWorkspaceReads,
       applyAccounts,
       normalizePagePayload,
       activityUrl,

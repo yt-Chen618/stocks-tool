@@ -65,6 +65,14 @@ def child_specs(args: argparse.Namespace, evidence_dir: Path) -> list[dict[str, 
         {"name": "alembic-heads", "command": [sys.executable, "-m", "alembic", "heads"]},
         {"name": "alembic-current", "command": [sys.executable, "-m", "alembic", "current"]},
         {
+            "name": "alembic-head-current-match",
+            "command": [
+                sys.executable, str(ROOT / "scripts" / "check_alembic_head_current.py"),
+                "--json-output", str(evidence_dir / "alembic-head-current-match.json"),
+            ],
+        },
+        {"name": "alembic-model-check", "command": [sys.executable, "-m", "alembic", "check"]},
+        {
             "name": "worktree-release-inventory",
             "command": [
                 sys.executable,

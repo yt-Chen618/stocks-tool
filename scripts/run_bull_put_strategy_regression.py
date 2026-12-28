@@ -52,7 +52,11 @@ from stocks_tool.domain.models import (
     TradingActionContext,
     TradingIntentReconciliationResult,
 )
-from stocks_tool.domain.enums import TradingIntentState, TradingOperation
+from stocks_tool.domain.enums import (
+    AccountSnapshotProvenance,
+    TradingIntentState,
+    TradingOperation,
+)
 from stocks_tool.application.services.orders import (
     TradingIntentConflictError,
     TradingIntentOutcomeUnknownError,
@@ -68,11 +72,16 @@ class InMemoryRuntimeRepository:
         self,
         *,
         external_account_id: str,
+        mode: ExecutionMode,
         strategy_id: str = "paper_bull_put_v1",
     ) -> BullPutStrategyRuntimeState | None:
         if self.state is None:
             return None
-        if self.state.external_account_id != external_account_id or self.state.strategy_id != strategy_id:
+        if (
+            self.state.external_account_id != external_account_id
+            or self.state.strategy_id != strategy_id
+            or self.state.mode != mode
+        ):
             return None
         return self.state
 
@@ -80,10 +89,12 @@ class InMemoryRuntimeRepository:
         self,
         *,
         external_account_id: str,
+        mode: ExecutionMode,
         strategy_id: str = "paper_bull_put_v1",
     ) -> BullPutStrategyRuntimeState | None:
         return self.get_runtime_state(
             external_account_id=external_account_id,
+            mode=mode,
             strategy_id=strategy_id,
         )
 
@@ -95,6 +106,13 @@ class InMemoryRuntimeRepository:
 @dataclass
 class InMemorySpreadRepository:
     items: dict[str, BullPutSpread]
+    runtime_states: InMemoryRuntimeRepository
+    journal_service: InMemoryJournalService
+
+    def settle_close(self, command) -> BullPutSpread:
+        self.runtime_states.upsert_runtime_state(command.apply_runtime(self.runtime_states.state))
+        self.journal_service.create_entry(command.journal)
+        return self.update_spread(command.spread)
 
     def create_spread(self, spread: BullPutSpread) -> BullPutSpread:
         self.items[spread.id] = spread
@@ -203,14 +221,43 @@ class StaticSnapshots:
     def __init__(self, snapshot: AccountSnapshot) -> None:
         self.snapshot = snapshot
 
-    def list_account_snapshots(self, external_account_id: str | None = None) -> list[AccountSnapshot]:
+    def get_latest_account_snapshot(
+        self,
+        *,
+        external_account_id: str,
+        mode: ExecutionMode,
+        trusted_only: bool,
+    ) -> AccountSnapshot | None:
+        snapshots = self.list_account_snapshots(
+            external_account_id=external_account_id,
+            mode=mode,
+            trusted_only=trusted_only,
+        )
+        return max(snapshots, key=lambda item: item.captured_at) if snapshots else None
+
+    def list_account_snapshots(
+        self,
+        *,
+        external_account_id: str | None = None,
+        mode: ExecutionMode | None = None,
+        trusted_only: bool = False,
+    ) -> list[AccountSnapshot]:
         if external_account_id is not None and external_account_id != self.snapshot.account_id:
+            return []
+        if mode is not None and self.snapshot.mode != mode:
+            return []
+        if trusted_only and self.snapshot.provenance is not AccountSnapshotProvenance.BROKER_SYNC:
             return []
         return [self.snapshot]
 
-    def create_account_snapshot(self, snapshot: AccountSnapshot) -> AccountSnapshot:
-        self.snapshot = snapshot
-        return snapshot
+    def create_account_snapshot(
+        self,
+        snapshot: AccountSnapshot,
+        *,
+        provenance: AccountSnapshotProvenance,
+    ) -> AccountSnapshot:
+        self.snapshot = snapshot.model_copy(update={"provenance": provenance})
+        return self.snapshot
 
 
 class FakeAdapter:
@@ -629,7 +676,10 @@ class FakeOrderService:
                 option_contract=request.option_contract,
                 raw_payload={
                     "submission_request": request_payload,
-                    "remote_order": {"executed_price": str(limit_price) if limit_price is not None else None},
+                    "remote_order": {
+                        "executed_price": str(limit_price) if limit_price is not None else None,
+                        "updated_at": "2026-05-23T15:05:00+00:00" if self.exit_phase else now.isoformat(),
+                    },
                 },
                 submitted_at=now,
                 created_at=now,
@@ -708,6 +758,8 @@ def build_snapshot() -> AccountSnapshot:
         id="snapshot-1",
         broker=BrokerName.LONGBRIDGE,
         account_id="LBPT10087357",
+        mode=ExecutionMode.PAPER,
+        provenance=AccountSnapshotProvenance.BROKER_SYNC,
         currency="USD",
         cash_balance=Decimal("25000"),
         net_liquidation=Decimal("50000"),
@@ -731,8 +783,8 @@ def main() -> None:
         adapter = FakeAdapter()
         order_service = FakeOrderService()
         journal_service = InMemoryJournalService()
-        spreads = InMemorySpreadRepository(items={})
         runtime_states = InMemoryRuntimeRepository()
+        spreads = InMemorySpreadRepository(items={}, runtime_states=runtime_states, journal_service=journal_service)
         pre_open_runs = InMemoryPreOpenRunRepository(items={})
         service = BullPutStrategyService(
             settings=settings,
@@ -806,6 +858,9 @@ def main() -> None:
             },
             "journal_titles": [entry.title for entry in journal_service.entries],
         }
+        failed_checks = [name for name, passed in payload["checks"].items() if not passed]
+        if failed_checks:
+            raise RuntimeError("Failed Bull Put checks: " + ", ".join(failed_checks))
         report = build_report(
             script="run_bull_put_strategy_regression.py",
             workflow="bull-put-paper-regression",

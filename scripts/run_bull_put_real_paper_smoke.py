@@ -120,6 +120,10 @@ def main() -> None:
                                 "last_scan_result": runtime.get("last_scan_result"),
                                 "last_review_status": runtime.get("last_review_status"),
                             },
+                            "account_id": args.account_id,
+                            "broker_order_submit_allowed": False,
+                            "local_repair_executed": False,
+                            "destructive_actions_executed": False,
                             "eligible_symbols": [preview["symbol"] for preview in eligible],
                             "previews": [
                                 {
