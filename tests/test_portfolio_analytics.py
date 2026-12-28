@@ -743,3 +743,32 @@ def test_historical_risk_is_rejected_without_point_in_time_strategy_records() ->
             external_account_id="LBPT10087357",
             as_of=datetime.now(timezone.utc),
         )
+
+
+@pytest.mark.parametrize("size, truncated", [(2, False), (3, True), (101, True)])
+def test_activity_overflow_uses_actual_limit_by_mode(sqlite_session, size, truncated):
+    account = "LBPT10087357"
+    sqlite_session.add(BrokerAccountRecord(id="account", broker="longbridge", external_account_id=account))
+    for i in range(size):
+        sqlite_session.add(OrderRecord(
+            id=f"order-{i}", broker_account_id="account", broker="longbridge", execution_mode="paper",
+            symbol="QQQ.US", quantity=1, side="buy", order_type="limit", time_in_force="day",
+        ))
+        sqlite_session.add(JournalEntryRecord(
+            id=f"paper-{i}", external_account_id=account, execution_mode="paper",
+            symbol="QQQ.US", entry_type="note", title="Scoped", notes="Standalone paper journal",
+        ))
+    sqlite_session.add(JournalEntryRecord(
+        id="live", external_account_id=account, execution_mode="live",
+        symbol="QQQ.US", entry_type="note", title="Live", notes="Foreign mode",
+    ))
+    sqlite_session.commit()
+    service = PortfolioAnalyticsService(sqlite_session)
+    risk = service.get_risk(external_account_id=account, max_items=2)
+    assert len(risk.links.orders) == 2
+    assert risk.links.truncated is truncated
+    assert risk.evidence.truncated is truncated
+    assert len(risk.links.journals) == 2
+    assert not risk.links.journal_ids_unscoped
+    assert "live" not in risk.links.journals
+    assert service.get_analytics(external_account_id=account).links.truncated is (size > 100)

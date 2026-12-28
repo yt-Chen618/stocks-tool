@@ -377,3 +377,29 @@ def test_multiple_actions_use_prior_close_once_and_preserve_security_master_tick
         "20240104,xyz,P",
         "20501231,xyz,P",
     ]
+
+
+def test_one_sized_quote_does_not_qualify_an_entire_option_dataset(tmp_path):
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    (dataset / "option_quotes.csv").write_text(
+        "underlying,expiration,strike,right,date,bid,ask,bid_size,ask_size,volume,open_interest,delta,available_at\n"
+        "SPY.US,2024-02-16,500,call,2024-01-02T15:00:00Z,1.20,1.30,25,30,999,100,-0.22,2024-01-01T15:00:00Z\n"
+        "SPY.US,2024-02-16,505,call,2024-01-02T15:00:00Z,0.90,1.00,0,22,888,80,-0.18,2024-01-01T15:00:00Z\n"
+    )
+    result = tmp_path / "result"
+    result.mkdir()
+    manifest = result / "lean-data-manifest.json"
+    manifest.write_text(json.dumps({
+        "files": [{"category": "option_quotes", "source": "option_quotes.csv"}],
+        "schema_version": "stocks-tool-lean-v1",
+    }))
+    staged = stage_registered_dataset(dataset, manifest, result)
+    assert "option_quote_size_unavailable" in staged.warnings
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps({"strategy": "bull_put", "symbols": ["SPY"], "formal": True}))
+    with pytest.raises(LeanExecutionError, match="option_quote_size_unavailable"):
+        LeanLauncher().build_command(LeanExecutionContext(
+            run_id="quote-size",dataset_path=dataset,config_path=request,result_path=result,
+            image_digest=LEAN_ENGINE_IMAGE_DIGEST,
+        ))

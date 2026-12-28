@@ -38,7 +38,7 @@
             throw error;
           }
         } catch (error) {
-          if (error instanceof Error && error.status) {
+          if (error?.name === "AbortError" || (error instanceof Error && error.status)) {
             throw error;
           }
           // Keep the status-based detail when the error payload is not JSON.
@@ -48,7 +48,9 @@
         throw error;
       }
 
-      return response.json();
+      // Retain the deadline until the body is consumed. Headers can arrive
+      // even when a confirmed order response never finishes streaming.
+      return await response.json();
     } catch (error) {
       if (error?.name === "AbortError" && timeoutMs !== null && timeoutMs !== undefined) {
         throw new Error(`Request timed out after ${Math.ceil(timeoutMs / 1000)}s.`);

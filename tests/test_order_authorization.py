@@ -120,6 +120,7 @@ def account_service(current: AccountSnapshot) -> OrderAuthorizationService:
     ]
     return OrderAuthorizationService(
         account_snapshots=repository,
+        orders=Mock(iter_reservation_orders=Mock(return_value=[])),
         market_data=market_data,
         max_snapshot_age_seconds=120,
         clock=lambda: NOW,
@@ -216,6 +217,7 @@ def test_manual_buy_requires_live_quote_evidence() -> None:
     market_data.get_quote.side_effect = RuntimeError("quote unavailable")
     authorization = OrderAuthorizationService(
         account_snapshots=repository,
+        orders=Mock(iter_reservation_orders=Mock(return_value=[])),
         market_data=market_data,
         clock=lambda: NOW,
     )
@@ -265,10 +267,15 @@ def test_manual_sell_does_not_treat_reserved_working_sell_as_available_position(
     )
     request = stock_buy().model_copy(update={"side": OrderSide.SELL, "quantity": 1})
 
+    authorization = account_service(snapshot(positions=[held]))
+    authorization.orders.iter_reservation_orders.return_value = [
+        (_local_order(side=OrderSide.SELL).model_copy(
+            update={"quantity": 20, "status": OrderStatus.SUBMITTED}
+        ), NOW)
+    ]
     with pytest.raises(OrderAuthorizationError) as caught:
-        account_service(snapshot(positions=[held])).authorize_manual_entry(
+        authorization.authorize_manual_entry(
             request=request,
-            reserved_quantity=Decimal("20"),
             evaluated_at=NOW,
         )
 
@@ -453,7 +460,7 @@ def _intent(*, state: TradingIntentState, request_hash: str) -> BrokerOrderInten
 
 
 def _order_service(*, ledger: Mock, adapter: Mock, authorization: Mock) -> OrderService:
-    ledger.list_intents.return_value = []
+    ledger.has_unresolved_intents.return_value = False
     accounts = Mock()
     accounts.get_by_external_account_id.return_value = Mock(
         broker=BrokerName.LONGBRIDGE,
@@ -710,6 +717,7 @@ def test_covered_call_rechecks_account_evidence_after_slow_candidate_refresh() -
     now = [NOW]
     authorization = OrderAuthorizationService(
         account_snapshots=repository,
+        orders=Mock(iter_reservation_orders=Mock(return_value=[])),
         clock=lambda: now[0],
     )
     checks = {"count": 0}
@@ -737,3 +745,116 @@ def test_covered_call_rechecks_account_evidence_after_slow_candidate_refresh() -
 
     assert caught.value.code == "account_snapshot_stale"
     assert checks["count"] == 2
+
+
+@pytest.mark.parametrize(
+    ("kind", "limit", "stop"),
+    [
+        (OrderType.MARKET, "1", None),
+        (OrderType.MARKET, None, "1"),
+        (OrderType.STOP, None, "1"),
+        (OrderType.STOP, "1", None),
+        (OrderType.STOP, "1", "0"),
+        (OrderType.LIMIT, None, "1"),
+        (OrderType.LIMIT, "1", "2"),
+    ],
+)
+def test_entry_and_replace_require_executable_price_ceiling(kind, limit, stop):
+    service = account_service(snapshot())
+    request = stock_buy(order_type=kind, limit_price=limit).model_copy(
+        update={"stop_price": Decimal(stop) if stop is not None else None}
+    )
+    with pytest.raises(OrderAuthorizationError):
+        service.authorize_manual_entry(request=request)
+    with pytest.raises(OrderAuthorizationError):
+        service.authorize_exposure_increasing_replace(
+            order=_local_order().model_copy(update={"order_type": kind}),
+            request=ReplaceOrderRequest(
+                quantity=1, limit_price=request.limit_price, stop_price=request.stop_price
+            ),
+        )
+    service.market_data.get_quote.assert_not_called()
+
+
+def test_stop_limit_uses_limit_not_trigger_and_market_reduction_remains_allowed():
+    service = account_service(snapshot())
+    order = stock_buy(order_type=OrderType.STOP).model_copy(update={"stop_price": Decimal("1")})
+    assert service.authorize_manual_entry(request=order).age_seconds == 5
+    with pytest.raises(OrderAuthorizationError) as raised:
+        service.authorize_manual_entry(request=order.model_copy(update={"limit_price": Decimal("30")}))
+    assert raised.value.code == "manual_entry_account_risk_exceeded"
+    held = PositionSnapshot(symbol="QQQ.US", asset_type=AssetType.ETF, quantity=10,
+                            average_cost=1, market_value=10, unrealized_pnl=0)
+    close = stock_buy(order_type=OrderType.MARKET, limit_price=None).model_copy(
+        update={"side": OrderSide.SELL}
+    )
+    account_service(snapshot(positions=[held])).authorize_manual_entry(request=close)
+
+
+@pytest.mark.parametrize("currency", ["HKD", ""])
+def test_manual_entry_needs_usd_account_values(currency):
+    current = snapshot().model_copy(update={"currency": currency})
+    with pytest.raises(OrderAuthorizationError) as exc:
+        account_service(current).authorize_manual_entry(request=stock_buy())
+    assert exc.value.code == "account_snapshot_currency_mismatch"
+
+
+def test_slow_manual_quote_cannot_extend_snapshot_freshness():
+    service = account_service(snapshot(age_seconds=119))
+    time = [NOW]
+    service.clock = lambda: time[0]
+    def delayed_quote(**kwargs):
+        time[0] += timedelta(seconds=5)
+        return service.market_data.get_quote.return_value
+    service.market_data.get_quote.side_effect = delayed_quote
+    with pytest.raises(OrderAuthorizationError) as exc:
+        service.authorize_manual_entry(request=stock_buy())
+    assert exc.value.code == "account_snapshot_stale"
+
+
+def test_manual_quote_for_another_symbol_is_not_authorization():
+    service = account_service(snapshot())
+    service.market_data.get_quote.return_value.symbol = "SPY.US"
+    with pytest.raises(OrderAuthorizationError) as exc:
+        service.authorize_manual_entry(request=stock_buy())
+    assert exc.value.code == "manual_entry_quote_unavailable"
+
+
+def test_expired_covered_call_proposal_blocks_open_and_roll_not_protective_close():
+    policy = _covered_policy(snapshot_check=Mock())
+    proposal = _covered_proposal(status=StrategyProposalStatus.APPROVED).model_copy(
+        update={"expires_at": NOW}
+    )
+    with pytest.raises(ValueError, match="expired"):
+        policy.authorize_open(
+            proposal=proposal, request=ExecuteCoveredCallProposalRequest(), parent_action_intent_id=None
+        )
+    with pytest.raises(ValueError, match="expired"):
+        policy.authorize_roll(proposal=proposal, request=ExecuteCoveredCallRollProposalRequest())
+    with pytest.raises(ValueError, match="expired"):
+        policy.authorize_roll_sell(
+            proposal=proposal, request=ExecuteCoveredCallRollProposalRequest(),
+            roll_from=_covered_candidate(), roll_to=_covered_candidate(),
+            buyback_order=_local_order(), proposed_sell_limit=Decimal("1.10"),
+        )
+    policy.authorize_close(
+        proposal=proposal.model_copy(update={"status": StrategyProposalStatus.EXECUTED}),
+        request=CloseCoveredCallProposalRequest(limit_price=Decimal("1.10")),
+    )
+
+
+def test_covered_call_expiring_during_refresh_is_rejected():
+    policy = _covered_policy(snapshot_check=Mock())
+    clock = [NOW]
+    policy.authorization_clock = lambda: clock[0]
+    def slow_refresh(*args):
+        clock[0] += timedelta(seconds=3)
+        return _covered_candidate()
+    policy.refresh_candidate = slow_refresh
+    proposal = _covered_proposal(status=StrategyProposalStatus.APPROVED).model_copy(
+        update={"expires_at": NOW + timedelta(seconds=1)}
+    )
+    with pytest.raises(ValueError, match="expired"):
+        policy.authorize_open(
+            proposal=proposal, request=ExecuteCoveredCallProposalRequest(), parent_action_intent_id=None
+        )

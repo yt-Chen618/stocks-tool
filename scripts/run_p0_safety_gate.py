@@ -96,6 +96,10 @@ def child_specs(args: argparse.Namespace, evidence_dir: Path) -> list[dict[str, 
             ],
         },
         {
+            "name": "alembic-model-check",
+            "command": [sys.executable, "-m", "alembic", "check"],
+        },
+        {
             "name": "order-idempotency-preflight",
             "command": [
                 sys.executable,

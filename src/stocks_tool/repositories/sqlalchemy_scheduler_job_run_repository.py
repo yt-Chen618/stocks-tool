@@ -10,19 +10,29 @@ from stocks_tool.domain.models import SchedulerJobRun, SchedulerTaskState
 from stocks_tool.ports.repository import SchedulerJobRunRepository, SchedulerTaskStateRepository
 
 
+def _utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
 class SQLAlchemySchedulerJobRunRepository(SchedulerJobRunRepository, SchedulerTaskStateRepository):
     def __init__(self, session: Session) -> None:
         self.session = session
 
-    def create_run(self, run: SchedulerJobRun, *, update_task_state: bool = True) -> SchedulerJobRun:
+    def create_run(
+        self, run: SchedulerJobRun, *, update_task_state: bool = True, lease_owner: str | None = None,
+    ) -> SchedulerJobRun:
         record = SchedulerJobRunRecord(id=run.id)
-        self.session.add(record)
-        self._apply_run(record, run)
-        if update_task_state:
-            self._upsert_state_from_run(run)
-        self.session.commit()
-        self.session.refresh(record)
-        return self._to_domain(record)
+        try:
+            self._apply_run(record, run)
+            if update_task_state and self._upsert_state_from_run(run, lease_owner=lease_owner) is None:
+                record.raw_payload = {**(record.raw_payload or {}), "lease_status": "lost"}
+            self.session.add(record)
+            self.session.commit()
+            self.session.refresh(record)
+            return self._to_domain(record)
+        except Exception:
+            self.session.rollback()
+            raise
 
     def list_runs(
         self,
@@ -137,7 +147,7 @@ class SQLAlchemySchedulerJobRunRepository(SchedulerJobRunRepository, SchedulerTa
             record.lease_owner
             and record.lease_owner != lease_owner
             and record.lease_expires_at is not None
-            and record.lease_expires_at > now
+            and _utc(record.lease_expires_at) > _utc(now)
         ):
             self.session.commit()
             return self._state_to_domain(record)
@@ -150,6 +160,23 @@ class SQLAlchemySchedulerJobRunRepository(SchedulerJobRunRepository, SchedulerTa
         self.session.refresh(record)
         return self._state_to_domain(record)
 
+    def renew_lease(
+        self, *, external_account_id: str, job_key: str, lease_owner: str,
+        now: datetime, lease_expires_at: datetime,
+    ) -> bool:
+        record = self._get_state_record(
+            external_account_id=external_account_id, job_key=job_key, for_update=True,
+        )
+        if (
+            record is None or record.lease_owner != lease_owner or not record.lease_expires_at
+            or _utc(record.lease_expires_at) <= _utc(now)
+        ):
+            self.session.rollback()
+            return False
+        record.lease_expires_at = lease_expires_at
+        self.session.commit()
+        return True
+
     def release_lease(
         self,
         *,
@@ -158,20 +185,24 @@ class SQLAlchemySchedulerJobRunRepository(SchedulerJobRunRepository, SchedulerTa
         lease_owner: str,
     ) -> SchedulerTaskState | None:
         record = self._get_state_record(external_account_id=external_account_id, job_key=job_key, for_update=True)
-        if record is None:
-            return None
-        if record.lease_owner == lease_owner:
-            record.lease_owner = None
-            record.lease_acquired_at = None
-            record.lease_expires_at = None
-            record.updated_at = datetime.now(timezone.utc)
+        if record is None or record.lease_owner != lease_owner:
             self.session.commit()
-            self.session.refresh(record)
+            return self._state_to_domain(record) if record is not None else None
+        record.lease_owner = None
+        record.lease_acquired_at = None
+        record.lease_expires_at = None
+        record.updated_at = datetime.now(timezone.utc)
+        self.session.commit()
+        self.session.refresh(record)
         return self._state_to_domain(record)
 
     def upsert_from_run(self, run: SchedulerJobRun) -> SchedulerTaskState:
         state = self._upsert_state_from_run(run)
         self.session.commit()
+        if state is None:
+            state = self._get_state_record(external_account_id=run.external_account_id, job_key=run.job_key)
+            if state is None:
+                raise ValueError("Missing scheduler task state.")
         self.session.refresh(state)
         return self._state_to_domain(state)
 
@@ -212,15 +243,32 @@ class SQLAlchemySchedulerJobRunRepository(SchedulerJobRunRepository, SchedulerTa
             SchedulerTaskStateRecord.job_key == job_key,
         )
         if for_update:
-            query = query.with_for_update()
+            query = query.with_for_update().execution_options(populate_existing=True)
         return self.session.execute(query).scalar_one_or_none()
 
-    def _upsert_state_from_run(self, run: SchedulerJobRun) -> SchedulerTaskStateRecord:
+    def _upsert_state_from_run(
+        self, run: SchedulerJobRun, *, lease_owner: str | None = None,
+    ) -> SchedulerTaskStateRecord | None:
         record = self._get_state_record(
             external_account_id=run.external_account_id,
             job_key=run.job_key,
             for_update=True,
         )
+        # Keep late observations in history but fence the latest projection
+        # using the same row lock as acquisition, renewal and release.
+        if record is None and lease_owner is not None:
+            return None
+        if record is not None:
+            if record.last_started_at and _utc(record.last_started_at) > _utc(run.started_at):
+                return None
+            if record.lease_owner != lease_owner:
+                return None
+            if lease_owner is not None and (
+                record.lease_expires_at is None
+                or _utc(record.lease_expires_at) <= _utc(run.completed_at or run.started_at)
+                or (record.lease_acquired_at and _utc(record.lease_acquired_at) > _utc(run.started_at))
+            ):
+                return None
         if record is None:
             record = SchedulerTaskStateRecord(id=run.id)
             self.session.add(record)

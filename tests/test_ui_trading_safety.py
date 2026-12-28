@@ -230,3 +230,93 @@ def test_legacy_idempotency_record_migrates_only_with_matching_signature() -> No
         "different": True,
         "generatedDifferent": False,
     }
+
+
+def test_write_timeout_locks_account_until_exact_key_terminal_after_reload():
+    result = run_node(r"""
+    (async () => {
+      const fs = require("fs"), vm = require("vm"), store = new Map();
+      global.window = {
+        crypto:{randomUUID:()=>"12345678-0000-0001"}, innerWidth:1440,
+        matchMedia:()=>({matches:false,addEventListener(){}}),
+        sessionStorage:{
+          get length(){return store.size}, key:i=>Array.from(store.keys())[i],
+          getItem:k=>store.get(k)||null, setItem:(k,v)=>store.set(k,v), removeItem:k=>store.delete(k)
+        },
+        StocksToolExecution:{setMobileReadonly(){}}, StocksToolI18n:{TRANSLATIONS:{}}, StocksToolFormatters:{},
+      };
+      global.document = {addEventListener(){},querySelectorAll:()=>[],body:{}};
+      for (const file of ["state","api-client","trading-safety","account-loader","app"])
+        vm.runInThisContext(fs.readFileSync("src/stocks_tool/ui/static/"+file+".js","utf8"));
+      document.body.dataset = {};
+      showTradeConfirmation = async()=>true;
+      els.statusBanner = {textContent:"",className:"",classList:{remove(){},add(){}}};
+      state.selectedAccountId="A"; state.accountLoadGeneration=1; state.coreDataHealthy=true;
+      state.recoveryStatusState="ready";
+      state.recoveryStatus={external_account_id:"A",mode:"paper",recovery_blocked:false};
+      let calls=0, during;
+      global.fetch=async (url, opts)=>{
+        calls++;
+        during = JSON.parse([...store.values()][0]);
+        return new Promise((_,reject)=>opts.signal.addEventListener("abort",()=>reject(opts.signal.reason)));
+      };
+      const submit=actionKey=>runConfirmedBrokerMutation({
+        actionKey, requestSignature:"signature", confirmation:{}, statusElement:null,
+      }, async key=>window.fetchJson("/orders/submit",{
+        headers:{"Idempotency-Key":key},method:"POST",timeoutMs:5
+      })).catch(()=>({}));
+      await submit("order-submit");
+      const held=state.unknownMutationLocks?.A?.length;
+      const another=await submit("order-cancel");
+      const newState={selectedAccountId:"A",accountLoadGeneration:2,accounts:[{external_account_id:"A"}]};
+      let response=null, lookedUpKey=null;
+      const loader=window.StocksToolAccountLoader.createAccountLoader({
+        state:newState,fetchJson:async (url,opts)=>{
+          if (!url.startsWith("/ops/trade-action-status?")) throw new Error("wrong route");
+          lookedUpKey=opts.headers["Idempotency-Key"];
+          if(!response)throw Object.assign(new Error("missing"),{status:404});
+          return response;
+        }
+      });
+      const restored=loader.rehydrateUnknownMutationLocks("A").length;
+      const check=async()=> (await loader.reconcileUnknownMutationLocks("A",2)).cleared.length;
+      const missing=await check();
+      response={id:"action",idempotency_key:during.key,external_account_id:"A",mode:"paper",state:"unknown"};
+      const unknown=await check();
+      response.state="persisted"; response.idempotency_key="different";
+      const wrongKey=await check();
+      response.idempotency_key=during.key; response.external_account_id="B";
+      const foreign=await check();
+      response.external_account_id="A";
+      const terminal=await check();
+      process.stdout.write(JSON.stringify({held,restored,blocked:another.blocked,calls,missing,unknown,
+        wrongKey,foreign,terminal,remaining:store.size,exact:lookedUpKey===during.key,
+        dispatched:during.outcomePending,conflictTerminal:isTerminalMutationError({status:409,code:"idempotency_conflict"})}));
+    })().catch(e=>{console.error(e);process.exit(1)});
+    """)
+    assert result == {
+        "held": 1, "restored": 1, "blocked": True, "calls": 1, "missing": 0,
+        "unknown": 0, "wrongKey": 0, "foreign": 0, "terminal": 1, "remaining": 0,
+        "exact": True, "dispatched": True, "conflictTerminal": False,
+    }
+
+
+def test_request_timeout_covers_a_stalled_response_body():
+    result = run_node(r"""
+    (async () => {
+      const fs = require("fs"), vm = require("vm");
+      global.window = {};
+      vm.runInThisContext(fs.readFileSync("src/stocks_tool/ui/static/api-client.js","utf8"));
+      global.fetch = async (_url, {signal}) => ({
+        ok: true,
+        json: async () => new Promise((resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), {once:true});
+          setTimeout(() => resolve("too-late"), 80);
+        }),
+      });
+      const outcome = await window.fetchJson("/orders/submit", {method:"POST", timeoutMs:10})
+        .catch(error=>error.message);
+      process.stdout.write(JSON.stringify({outcome}));
+    })().catch(error=>{console.error(error);process.exit(1)});
+    """)
+    assert "timed out" in result["outcome"]

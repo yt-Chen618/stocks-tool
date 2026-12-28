@@ -634,7 +634,7 @@
           resetSavedComparisons("账户已切换，请读取当前模拟账户的历史记录");
           renderEmpty("账户已切换。旧账户的时段证据已卸载，请重新读取当前模拟账户。");
         }
-        if (ui().getWorkspace?.() === "macro") {
+        if (event.payload?.reason !== "empty" && ui().getWorkspace?.() === "macro") {
           void readLatest();
           void loadSavedComparisons({ reset: true });
         }

@@ -42,7 +42,7 @@ from stocks_tool.domain.models import (
     SecurityQuoteSnapshot,
     SessionQuote,
 )
-from stocks_tool.domain.option_symbols import parse_us_option_symbol
+from stocks_tool.domain.option_symbols import parse_us_option_symbol, position_contract_multiplier
 from stocks_tool.ports.broker import BrokerAdapter
 
 logger = logging.getLogger(__name__)
@@ -100,7 +100,28 @@ class LongbridgeMutationOutcomeUnknownError(LongbridgeIntegrationError):
 
 
 class LongbridgeOrderNotAcceptedError(LongbridgeIntegrationError):
-    """Structured broker evidence confirms the mutation was not accepted."""
+    """Local non-dispatch or explicit broker evidence rules out acceptance."""
+
+
+def require_bound_account(settings: Settings, external_account_id: str, mode: ExecutionMode) -> str:
+    """Bind a credential slot before any account-scoped SDK operation."""
+    paper = settings.longbridge_paper_account_id.strip()
+    live = settings.longbridge_live_account_id.strip()
+    expected = paper if mode == ExecutionMode.PAPER else live
+    if not expected or external_account_id != expected or (live and live == paper):
+        raise LongbridgeConfigurationError(
+            f"Selected account is not bound to the Longbridge {mode.value} credential."
+        )
+    return expected
+
+
+def _verify_provider_account(record: Any, bound_id: str) -> None:
+    # AccountBalance in the pinned SDK does not normally return an account
+    # number. A position channel is an account type, not a verified identity.
+    for field in ("account_no", "account_id"):
+        reported = getattr(record, field, None)
+        if reported and str(reported).strip() != bound_id:
+            raise LongbridgeIntegrationError("Longbridge returned data for a different account.")
 
 
 class LongbridgeBrokerAdapter(BrokerAdapter):
@@ -150,10 +171,10 @@ class LongbridgeBrokerAdapter(BrokerAdapter):
             and self.settings.longbridge_paper_access_token
         )
         return BrokerProfile(
-            id="longbridge-paper-LBPT10087357",
+            id=f"longbridge-paper-{self.settings.longbridge_paper_account_id.strip()}",
             broker=self.name,
             name=self.name,
-            external_account_id="LBPT10087357",
+            external_account_id=self.settings.longbridge_paper_account_id.strip(),
             mode=ExecutionMode.PAPER,
             supported_modes=[ExecutionMode.PAPER, ExecutionMode.LIVE],
             capabilities=[
@@ -531,20 +552,27 @@ class LongbridgeBrokerAdapter(BrokerAdapter):
         currency: str | None = None,
         options_level: str | None = None,
     ) -> AccountSnapshot:
+        bound_id = require_bound_account(self.settings, external_account_id, mode)
+
         def _build_snapshot() -> AccountSnapshot:
             sdk = self._load_sdk()
             config = self._build_config(mode=mode, sdk=sdk)
             trade_context = sdk["TradeContext"](config)
             quote_context = sdk["QuoteContext"](config)
 
+            # Use the start of the observation window. A fill during the SDK
+            # reads cannot safely be assumed to be present in every response.
+            captured_at = datetime.now(timezone.utc)
             balances = trade_context.account_balance(currency)
             balance = self._pick_account_balance(balances=balances, currency=currency)
 
+            _verify_provider_account(balance, bound_id)
             positions_response = trade_context.stock_positions()
+            _verify_provider_account(positions_response, bound_id)
+            for channel in getattr(positions_response, "channels", ()):
+                _verify_provider_account(channel, bound_id)
             stock_positions = self._extract_stock_positions(positions_response)
             quote_by_symbol = self._load_quotes_by_symbol(quote_context, stock_positions)
-            captured_at = datetime.now(timezone.utc)
-
             positions = [
                 self._map_position_snapshot(position=position, quote=quote_by_symbol.get(position.symbol))
                 for position in stock_positions
@@ -552,7 +580,7 @@ class LongbridgeBrokerAdapter(BrokerAdapter):
 
             return AccountSnapshot(
                 broker=self.name,
-                account_id=external_account_id,
+                account_id=bound_id,
                 mode=mode,
                 currency=(getattr(balance, "currency", None) or currency or "USD"),
                 cash_balance=self._to_decimal(getattr(balance, "total_cash", None)),
@@ -598,6 +626,8 @@ class LongbridgeBrokerAdapter(BrokerAdapter):
         self,
         request: CreateOrderRequest,
     ) -> BrokerOrderSnapshot:
+        require_bound_account(self.settings, request.external_account_id, request.mode)
+
         def _submit_order() -> BrokerOrderSnapshot:
             sdk = self._load_sdk()
             config = self._build_config(mode=request.mode, sdk=sdk)
@@ -1039,8 +1069,13 @@ class LongbridgeBrokerAdapter(BrokerAdapter):
         mutation: bool = False,
     ) -> T:
         circuit_key = self._circuit_key_for_action(action)
-        self._raise_if_circuit_open(action, circuit_key=circuit_key)
-        self._raise_if_sdk_action_quarantined(action)
+        try:
+            self._raise_if_circuit_open(action, circuit_key=circuit_key)
+            self._raise_if_sdk_action_quarantined(action)
+        except LongbridgeIntegrationError as exc:
+            if mutation:
+                raise LongbridgeOrderNotAcceptedError(f"Mutation not started. {exc}") from exc
+            raise
         future = self._executor.submit(func)
         try:
             return future.result(timeout=max(1, self.settings.longbridge_request_timeout_seconds))
@@ -1060,7 +1095,11 @@ class LongbridgeBrokerAdapter(BrokerAdapter):
                 circuit_key=circuit_key,
                 reason=timeout_reason,
             )
-            if mutation and not canceled:
+            if mutation and canceled:
+                raise LongbridgeOrderNotAcceptedError(
+                    f"{timeout_reason} The queued mutation was not started."
+                ) from exc
+            if mutation:
                 raise LongbridgeMutationOutcomeUnknownError(
                     f"{timeout_reason} The mutation outcome is unknown; reconcile before retrying."
                 ) from exc
@@ -1254,8 +1293,12 @@ class LongbridgeBrokerAdapter(BrokerAdapter):
         if not symbols:
             return {}
 
-        quotes = quote_context.quote(symbols)
-        return {getattr(quote, "symbol"): quote for quote in quotes}
+        option_symbols = [symbol for symbol in symbols if parse_us_option_symbol(symbol)]
+        stocks = sorted(set(symbols) - set(option_symbols))
+        quotes = list(quote_context.quote(stocks)) if stocks else []
+        if option_symbols:
+            quotes.extend(quote_context.option_quote(option_symbols))
+        return {quote.symbol: quote for quote in quotes}
 
     def _map_position_snapshot(
         self,
@@ -1265,22 +1308,27 @@ class LongbridgeBrokerAdapter(BrokerAdapter):
         quantity = self._to_decimal(getattr(position, "quantity", None))
         average_cost = self._to_decimal(getattr(position, "cost_price", None))
         mark_price = self._to_decimal(getattr(quote, "last_done", None), default=average_cost)
-        market_value = quantity * mark_price
-        cost_basis = quantity * average_cost
-        unrealized_pnl = market_value - cost_basis
+        parsed = parse_us_option_symbol(position.symbol)
+        reported = getattr(quote, "contract_multiplier", None)
+        multiplier = position_contract_multiplier(parsed, reported) if parsed else Decimal(1)
+        if multiplier is None:
+            raise LongbridgeIntegrationError(f"Unavailable contract multiplier for {position.symbol}.")
+        # Quantity is contracts for options. Both quote and cost price are per unit.
+        units = quantity * multiplier
+        market_value = units * mark_price
+        unrealized_pnl = market_value - units * average_cost
 
         return PositionSnapshot(
             symbol=getattr(position, "symbol"),
-            asset_type=(
-                AssetType.OPTION
-                if parse_us_option_symbol(str(getattr(position, "symbol", ""))) is not None
-                else AssetType.STOCK
-            ),
+            asset_type=AssetType.OPTION if parsed else AssetType.STOCK,
             quantity=quantity,
             average_cost=average_cost,
             market_value=market_value,
             unrealized_pnl=unrealized_pnl,
             raw_payload={
+                "contract_multiplier": str(multiplier) if parsed else None,
+                "multiplier_source": ("provider" if reported is not None else "standard_us") if parsed else None,
+                "mark_source": "last_done" if getattr(quote, "last_done", None) is not None else "cost_fallback",
                 "position": self._serialize_attrs(
                     position,
                     [
@@ -1431,6 +1479,10 @@ class LongbridgeBrokerAdapter(BrokerAdapter):
         detail: Any,
         mode: ExecutionMode,
     ) -> BrokerOrderSnapshot:
+        reported_id = getattr(detail, "account_no", None) or getattr(detail, "account_id", None)
+        if reported_id:
+            bound = self.settings.longbridge_paper_account_id if mode == ExecutionMode.PAPER else self.settings.longbridge_live_account_id
+            _verify_provider_account(detail, bound.strip())
         return BrokerOrderSnapshot(
             external_order_id=getattr(detail, "order_id"),
             symbol=getattr(detail, "symbol"),

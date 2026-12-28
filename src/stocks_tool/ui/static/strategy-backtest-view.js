@@ -387,6 +387,19 @@
     });
     ui().subscribe((event) => {
       if (event.type === "workspace" && event.workspace === "strategy") void loadRuns();
+      if (event.type === "account-state" && event.payload?.reason === "empty") {
+        ++loadToken;
+        ++detailToken;
+        runs = [];
+        datasets = [];
+        selectedRun = null;
+        setStatus("");
+        renderDatasets();
+        renderList();
+        renderDetail();
+        updateActions();
+        return;
+      }
       if (event.type === "account-state" && ui().getWorkspace() === "strategy") void loadRuns();
     });
     renderDetail();

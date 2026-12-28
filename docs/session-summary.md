@@ -1,6 +1,6 @@
 # Session Summary
 
-Last updated: 2026-10-04
+Last updated: 2026-12-28
 
 ## Project
 
@@ -39,7 +39,7 @@ The pre-shrink historical handoff was copied to a local archive outside the repo
 - Covered call: `/strategies/covered-call/*`
 - Zero-DTE lottery: `/strategies/zero-dte-lottery/*`
 - Strategy ledger and advisor: `/strategies/experiment`, `/strategies/proposals*`, `/strategies/runs*`, `/strategies/signals*`, `/strategies/reviews*`, `/strategies/advisor*`
-- Operator posture and audit: `/ops/unattended-status`, `/ops/recovery-status`, `/ops/scheduler`, `/ops/consistency`, `/ops/audit`, `/ops/audit/summary`, `/ops/trading-intents`, `/ops/trade-actions`, `/ops/reason-codes`
+- Operator posture and audit: `/ops/trade-action-status`, `/ops/unattended-status`, `/ops/recovery-status`, `/ops/scheduler`, `/ops/consistency`, `/ops/audit`, `/ops/audit/summary`, `/ops/trading-intents`, `/ops/trade-actions`, `/ops/reason-codes`
 
 ## Local Startup
 
@@ -57,6 +57,13 @@ Open:
 - Swagger: `http://127.0.0.1:8000/docs`
 
 ## Current Implementation State
+
+### 2026-12-28 repository review follow-up
+
+- Source baseline `a92ad9b` on `codex/professional-workbench-20261004`. The December review addresses R01–R28. Keep the October history below as prior evidence.
+- Head `20261228_0028` adds bounded pre-open timeline ordering and verifies Bull Put order links, including pre-existing constraints. It also separates exposure changes from metadata-only order refreshes. Review `docs/database.md` and `docs/runtime-operations.md` for migration and rollback. The isolated restore of the October 0024 backup preserved the original columns and data of 30 business tables across upgrade, downgrade and re-upgrade. No operator database migration was run during the code review repair.
+- Revalidate before release with `p0-safety`, `operator-platform-v8` and the query and engine checks in `docs/regression-matrix.md`. The new read-only action-status lookup supports interrupted browser writes. Use the same account, mode and original key, including after reload.
+- Keep paper entry protections active. The real-order canary, live and Zero-DTE execution, external model calls, and licensed historical performance evaluation remain separate from local software checks. New simulation fixtures exercise multi-lot holdings, partial orders and fee accounting.
 
 ### 2026-10-04 Professional workbench upgrade
 

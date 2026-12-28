@@ -205,7 +205,12 @@ def request_for(strategy: str, result_root: Path) -> Path:
         "slippage_model": {"name": "zero_slippage_fixture"},
         "lifecycle_model": {"name": "explicit_options_lifecycle", "market_cutoff": "09:32 America/New_York"},
         "initial_stock_lots": (
-            [{"symbol": "SPY", "quantity": 100, "acquisition_price": "100", "acquisition_fee": "1"}]
+            # Two lots must seed one covered 100-share position at average cost
+            # 100. Overwriting the first lot leaves only 50 shares and no sell.
+            [
+                {"symbol": "SPY", "quantity": 50, "acquisition_price": "90", "acquisition_fee": "0.40"},
+                {"symbol": "SPY", "quantity": 50, "acquisition_price": "110", "acquisition_fee": "0.60"},
+            ]
             if strategy == "covered_call"
             else []
         ),

@@ -128,7 +128,6 @@ async def lifespan(app: FastAPI):
         getattr(settings, "shutdown_timeout_seconds", _DEFAULT_SHUTDOWN_TIMEOUT_SECONDS)
     )
     app.state.scheduler_started_at = None
-    app.state.scheduler_heartbeat_at = None
     app.state.scheduler_shutdown = {"status": "not_started"}
     app.state.backtest_dispatcher_shutdown = {"status": "not_started"}
     app.state.longbridge_market_data_prewarm_shutdown = {"status": "not_started"}

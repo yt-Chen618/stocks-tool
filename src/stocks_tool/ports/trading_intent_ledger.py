@@ -72,6 +72,11 @@ class TradingIntentLedger(Protocol):
     def get_action(self, action_intent_id: str) -> TradeActionIntent | None:
         ...
 
+    def find_action(
+        self, *, external_account_id: str, mode: ExecutionMode, idempotency_key: str,
+    ) -> TradeActionIntent | None:
+        ...
+
     def list_actions(
         self,
         *,
@@ -216,5 +221,6 @@ class TradingIntentLedger(Protocol):
         external_account_id: str,
         mode: ExecutionMode,
         exclude_action_intent_id: str | None = None,
+        exclude_order_intent_id: str | None = None,
     ) -> bool:
         ...

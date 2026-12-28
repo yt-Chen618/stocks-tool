@@ -6,8 +6,7 @@ import sys
 from pathlib import Path
 
 
-def test_first_leg_immediate_fill_cannot_activate_before_second_leg_is_submitted(tmp_path: Path) -> None:
-    """Regression for a synchronous callback during multi-leg submission."""
+def _run_lean_probe(tmp_path: Path, program: str) -> None:
 
     stub_root = tmp_path / "stubs"
     stub_root.mkdir()
@@ -79,22 +78,7 @@ class FakeAlgorithm(module._StrategyAlgorithm):
             return SimpleNamespace(order_id=order_id)
         raise RuntimeError("second leg rejected before submission")
 
-algorithm = FakeAlgorithm()
-try:
-    algorithm._new_order_group(
-        kind="probe",
-        symbol="SPY",
-        legs=[
-            {"name": "protective", "symbol": "LONG", "quantity": 1},
-            {"name": "short", "symbol": "SHORT", "quantity": -1},
-        ],
-        metadata={},
-    )
-except RuntimeError:
-    pass
-assert algorithm.activated is False
-assert algorithm.calls == 2
-assert "SPY" in algorithm._blocked_symbols
+""" + program + """
 print("ok")
 """,
         encoding="utf-8",
@@ -113,3 +97,63 @@ print("ok")
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+def test_first_leg_immediate_fill_cannot_activate_before_second_leg_is_submitted(tmp_path: Path) -> None:
+    """Regression for a synchronous callback during multi-leg submission."""
+    _run_lean_probe(tmp_path, """
+algorithm = FakeAlgorithm()
+try:
+    algorithm._new_order_group(
+        kind="probe",
+        symbol="SPY",
+        legs=[
+            {"name": "protective", "symbol": "LONG", "quantity": 1},
+            {"name": "short", "symbol": "SHORT", "quantity": -1},
+        ],
+        metadata={},
+    )
+except RuntimeError:
+    pass
+assert algorithm.activated is False
+assert algorithm.calls == 2
+assert "SPY" in algorithm._blocked_symbols
+""")
+
+
+def test_multiple_inventory_lots_seed_one_weighted_holding_per_symbol(tmp_path):
+    _run_lean_probe(tmp_path, """
+a = FakeAlgorithm()
+a._initial_lots = [
+    {"symbol":"SPY","quantity":"100","acquisition_price":"100","acquisition_fee":"1"},
+    {"symbol":"QQQ","quantity":"10","acquisition_price":"300"},
+    {"symbol":"SPY","quantity":"300","acquisition_price":"110","acquisition_fee":"1"},
+]
+a.time = object()
+module.TradeBar = lambda time, symbol, price, *args: (symbol,price)
+prices, holdings = [], []
+a.securities = {sym: SimpleNamespace(symbol=sym, set_market_price=prices.append) for sym in ("SPY","QQQ")}
+a.portfolio = {sym: SimpleNamespace(set_holdings=lambda symbol=sym, **kw: holdings.append((symbol,kw))) for sym in a.securities}
+a._seed_stock_lots({"SPY":"SPY", "QQQ":"QQQ"})
+assert sorted(prices) == [("QQQ",300.0), ("SPY",107.5)], prices
+assert sorted(holdings) == [("QQQ",{"quantity":10.0,"average_price":300.0}),
+                            ("SPY",{"quantity":400.0,"average_price":107.5})], holdings
+assert sum(row["quantity"]*row["average_price"] for _,row in holdings) == 46000
+""")
+
+
+def test_formal_strategy_cannot_finish_with_partial_exposure(tmp_path):
+    _run_lean_probe(tmp_path, """
+for pending,unhedged in [({"a":1},{}),({},{"b":1})]:
+    a = FakeAlgorithm()
+    a._formal = True
+    a._quality = {"option_quotes_seen":10,"missing_greeks":0}
+    a._pending_groups = pending
+    a._unhedged_groups = unhedged
+    a.set_runtime_statistic = lambda *args: None
+    try:
+        a.on_end_of_algorithm()
+    except RuntimeError as error:
+        assert "order groups" in str(error)
+    else:
+        raise AssertionError("formal algorithm ended with incomplete groups")
+""")

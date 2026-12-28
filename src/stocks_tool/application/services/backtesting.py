@@ -27,6 +27,7 @@ from stocks_tool.adapters.backtesting.lean import (
     LeanExecutionContext,
     LeanExecutionError,
     LeanLauncher,
+    require_completed_order_groups,
 )
 from stocks_tool.adapters.backtesting.engine_lock import (
     LEAN_ENGINE_IMAGE_DIGEST,
@@ -806,7 +807,9 @@ class BacktestingService:
                 if latest is not None and latest.cancel_requested:
                     repository.finish_run(run_id, state=BacktestState.CANCELLED, owner=owner)
                 else:
-                    result = self._parse_result(run_id, payload)
+                    result = self._parse_result(
+                        run_id, payload, formal=bool(run.run_manifest.get("formal", True)),
+                    )
                     repository.finish_run(run_id, state=BacktestState.SUCCEEDED, result=result, owner=owner)
             except BacktestDataBlockedError as exc:
                 stop_heartbeat()
@@ -870,7 +873,8 @@ class BacktestingService:
         )
 
     @staticmethod
-    def _parse_result(run_id: str, payload: dict[str, Any]) -> BacktestResult:
+    def _parse_result(run_id: str, payload: dict[str, Any], *, formal: bool = False) -> BacktestResult:
+        require_completed_order_groups(payload, formal=formal)
         payload = dict(payload)
         payload["run_id"] = run_id
         payload.pop("semantic_hash", None)

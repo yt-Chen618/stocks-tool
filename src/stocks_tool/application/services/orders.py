@@ -10,6 +10,8 @@ from stocks_tool.core.config import Settings
 from stocks_tool.adapters.brokers.longbridge import (
     LongbridgeConfigurationError,
     LongbridgeDependencyError,
+    LongbridgeIntegrationError,
+    require_bound_account,
     LongbridgeOrderNotAcceptedError,
 )
 from stocks_tool.application.services.order_authorization import (
@@ -235,6 +237,15 @@ class OrderService:
             return None
         return self.intent_ledger.get_action(action_intent_id)
 
+    def find_trade_action(
+        self, *, external_account_id: str, mode: ExecutionMode, idempotency_key: str,
+    ) -> TradeActionIntent | None:
+        if self.intent_ledger is None:
+            raise RuntimeError("Trading intent ledger is unavailable.")
+        return self.intent_ledger.find_action(
+            external_account_id=external_account_id, mode=mode, idempotency_key=idempotency_key,
+        )
+
     def list_trade_actions(
         self,
         *,
@@ -403,13 +414,14 @@ class OrderService:
             )
 
         now = datetime.now(timezone.utc)
+        require_bound_account(self.settings, external_account_id, mode)
         history_start_at = min(
             self._as_utc(intent.created_at)
             for intent in intents
         )
         exact_lookup_failures: dict[str, str] = {}
         exact_lookup_successes: set[str] = set()
-        exact_remote_orders: dict[str, BrokerOrderSnapshot] = {}
+        exact_remote_orders: list[BrokerOrderSnapshot] = []
         for intent in intents:
             if intent.operation not in {
                 TradingOperation.CANCEL,
@@ -432,13 +444,13 @@ class OrderService:
                         "broker returned no matching order detail"
                     )
                 exact_lookup_successes.add(intent.id)
-                exact_remote_orders[expected_external_id] = exact_snapshot
+                exact_remote_orders.append(exact_snapshot)
             except Exception as exc:
                 exact_lookup_failures[intent.id] = (
                     f"exact broker order lookup failed for '{expected_external_id}': {exc}"
                 )
         try:
-            remote_orders = self.longbridge_adapter.list_today_orders(mode=mode)
+            remote_orders = list(self.longbridge_adapter.list_today_orders(mode=mode))
             remote_orders.extend(
                 self.longbridge_adapter.list_history_orders(
                     mode=mode,
@@ -463,20 +475,36 @@ class OrderService:
                 warnings=[warning],
             )
 
-        unique_remote_orders = {
-            snapshot.external_order_id: snapshot
-            for snapshot in remote_orders
-            if snapshot.external_order_id
-        }
-        unique_remote_orders.update(exact_remote_orders)
+        observations: dict[str, list[BrokerOrderSnapshot]] = {}
+        for row in (*remote_orders, *exact_remote_orders):
+            observations.setdefault(row.external_order_id, []).append(row)
+        unique_remote_orders: dict[str, BrokerOrderSnapshot] = {}
+        conflicts: list[BrokerOrderSnapshot] = []
+        for external_id, rows in observations.items():
+            latest = self._consistent_observation(rows)
+            if not external_id or latest is None or latest.mode != mode:
+                conflicts.extend(rows)
+            else:
+                unique_remote_orders[external_id] = latest
+
         resolved_ids: list[str] = []
         for intent in intents:
+            known_id = self._known_external_order_id(intent)
+            if any(
+                self._snapshot_has_broker_marker(intent, row)
+                or (known_id and row.external_order_id == known_id)
+                for row in conflicts
+            ):
+                warning = f"Intent {intent.id} has conflicting broker observations; reconciliation remains pending."
+                self.intent_ledger.record_reconciliation_attempt(intent.id, warning, zero_match=False)
+                warnings.append(warning)
+                continue
             matches = [
                 snapshot
                 for snapshot in unique_remote_orders.values()
                 if self._snapshot_matches_intent(intent, snapshot)
             ]
-            if len(matches) != 1:
+            if len(matches) != 1 or intent.id in exact_lookup_failures:
                 warning = (
                     f"Intent {intent.id} matched {len(matches)} broker orders; "
                     "it remains unknown and no broker mutation was retried."
@@ -618,20 +646,21 @@ class OrderService:
                         "Opening broker authorization is unavailable; the order was not submitted.",
                     )
                 if action_class == OrderActionClass.MANUAL_ENTRY:
-                    if self._has_other_unresolved_intents(
-                        external_account_id=request.external_account_id,
-                        mode=request.mode,
-                        excluded_intent_id=intent_id,
-                    ):
+                    if self._has_other_unresolved_intents(prepared.intent):
                         raise OrderAuthorizationError(
                             "manual_entry_unresolved_intent",
                             "Manual entry is blocked while another broker intent remains unresolved.",
                         )
-                    self.order_authorization.authorize_manual_entry(
-                        request=request,
-                        reserved_quantity=self._working_order_reservation(request),
-                        reserved_notional=self._working_order_reserved_notional(request),
+                    self.order_authorization.authorize_manual_entry(request=request)
+            elif action_context.action == "covered_call_close" or (
+                action_context.action == "covered_call_roll" and action_context.leg == "roll_buyback"
+            ):
+                if self.order_authorization is None or self._has_other_unresolved_intents(prepared.intent):
+                    raise OrderAuthorizationError(
+                        "covered_call_buyback_unavailable",
+                        "Buyback requires current account evidence and resolved prior intents.",
                     )
+                self.order_authorization.require_short_call_buyback(request)
             elif action_class == OrderActionClass.UNKNOWN:
                 raise OrderAuthorizationError(
                     "order_action_unclassified",
@@ -645,6 +674,7 @@ class OrderService:
             update={"remark": self._remark_with_marker(broker_marker, request.remark)}
         )
         try:
+            require_bound_account(self.settings, request.external_account_id, request.mode)
             remote_snapshot = self.longbridge_adapter.submit_order(broker_request)
         except (LongbridgeConfigurationError, LongbridgeDependencyError) as exc:
             self.intent_ledger.mark_rejected(intent_id, str(exc))
@@ -699,24 +729,6 @@ class OrderService:
             self._mark_unknown_safely(intent_id, exc)
             raise TradingIntentOutcomeUnknownError(intent_id) from exc
 
-    def _submit_order_without_intent_ledger(self, request: CreateOrderRequest) -> Order:
-        remote_snapshot = self.longbridge_adapter.submit_order(request)
-        order = self._build_submitted_order(
-            request=request,
-            remote_snapshot=remote_snapshot,
-            order_intent_id=None,
-        )
-        persisted_order = self.orders.create_order(order)
-        self._sync_execution_from_snapshot(persisted_order, remote_snapshot)
-        self._append_order_audit_event(
-            persisted_order,
-            action="paper_order_submitted",
-            before=None,
-            after={"status": persisted_order.status.value},
-            summary=f"{persisted_order.symbol} {persisted_order.side.value} paper order submitted.",
-        )
-        return persisted_order
-
     @staticmethod
     def _build_submitted_order(
         *,
@@ -762,6 +774,7 @@ class OrderService:
         if order.broker != BrokerName.LONGBRIDGE:
             raise NotImplementedError(f"Broker '{order.broker.value}' is not supported yet.")
 
+        require_bound_account(self.settings, order.external_account_id, order.mode)
         remote_snapshot = self.longbridge_adapter.get_order(
             external_order_id=order.external_order_id,
             mode=order.mode,
@@ -807,7 +820,7 @@ class OrderService:
             "side": order.side.value,
             "quantity": order.quantity,
         }
-        intent_id, replay = self._prepare_existing_order_intent(
+        intent, replay = self._prepare_existing_order_intent(
             order=order,
             idempotency_key=idempotency_key,
             action_context=action_context,
@@ -817,9 +830,9 @@ class OrderService:
         )
         if replay is not None:
             return replay
-        assert intent_id is not None
+        intent_id = intent.id
         remote_snapshot = self._run_broker_mutation(
-            intent_id,
+            intent_id, order,
             lambda: self.longbridge_adapter.cancel_order(
                 external_order_id=order.external_order_id or "",
                 mode=order.mode,
@@ -877,7 +890,7 @@ class OrderService:
             "stop_price": replacement_payload["stop_price"],
             "replacement": replacement_payload,
         }
-        intent_id, replay = self._prepare_existing_order_intent(
+        intent, replay = self._prepare_existing_order_intent(
             order=order,
             idempotency_key=idempotency_key,
             action_context=action_context,
@@ -887,7 +900,7 @@ class OrderService:
         )
         if replay is not None:
             return replay
-        assert intent_id is not None
+        intent_id = intent.id
         try:
             action_class = self._action_class_for_order(order)
             if action_class == OrderActionClass.PROTECTIVE:
@@ -902,11 +915,7 @@ class OrderService:
                         "order_authorization_unavailable",
                         "Opening broker authorization is unavailable; the replacement was not submitted.",
                     )
-                if self._has_other_unresolved_intents(
-                    external_account_id=order.external_account_id,
-                    mode=order.mode,
-                    excluded_intent_id=intent_id,
-                ):
+                if self._has_other_unresolved_intents(intent):
                     raise OrderAuthorizationError(
                         "manual_entry_unresolved_intent",
                         "Exposure-increasing replacement is blocked while another broker intent remains unresolved.",
@@ -914,8 +923,6 @@ class OrderService:
                 self.order_authorization.authorize_exposure_increasing_replace(
                     order=order,
                     request=request,
-                    reserved_quantity=self._working_order_reservation_for_order(order),
-                    reserved_notional=self._working_order_reserved_notional_for_order(order),
                 )
         except OrderAuthorizationError as exc:
             self.intent_ledger.mark_rejected(intent_id, str(exc))
@@ -926,7 +933,7 @@ class OrderService:
             idempotency_key=idempotency_key,
         )
         remote_snapshot = self._run_broker_mutation(
-            intent_id,
+            intent_id, order,
             lambda: self.longbridge_adapter.replace_order(
                 external_order_id=order.external_order_id or "",
                 quantity=request.quantity,
@@ -985,6 +992,7 @@ class OrderService:
         )
 
         try:
+            require_bound_account(self.settings, external_account_id, mode)
             remote_orders = self.longbridge_adapter.list_today_orders(
                 mode=mode,
                 symbol=symbol,
@@ -1010,6 +1018,8 @@ class OrderService:
                     self._sync_execution_from_snapshot(persisted_order, remote_snapshot)
                     persisted_orders.append(persisted_order)
                 else:
+                    if existing.external_account_id != external_account_id or existing.mode != mode:
+                        raise LongbridgeIntegrationError("Broker order belongs to another account or mode.")
                     updated_orders += 1
                     persisted_orders.append(self._merge_remote_snapshot(existing, remote_snapshot))
 
@@ -1047,7 +1057,7 @@ class OrderService:
         operation: TradingOperation,
         request_payload: dict,
         parent_action_intent_id: str | None,
-    ) -> tuple[str | None, Order | None]:
+    ) -> tuple[BrokerOrderIntent, Order | None]:
         if self.intent_ledger is None:
             raise RuntimeError("Trading intent ledger is unavailable.")
         request_hash = self._request_hash(request_payload)
@@ -1069,7 +1079,7 @@ class OrderService:
             parent_action_intent_id=parent_action_intent_id,
         )
         replay = self._resolve_prepared_intent(prepared, request_hash=request_hash)
-        return (None, replay) if replay is not None else (prepared.intent.id, None)
+        return prepared.intent, replay
 
     def _action_class_for_order(self, order: Order) -> str:
         if self.intent_ledger is None or order.order_intent_id is None:
@@ -1077,173 +1087,34 @@ class OrderService:
         intent = self.intent_ledger.get_intent(order.order_intent_id)
         return action_class_from_intent(intent)
 
-    def _has_other_unresolved_intents(
-        self,
-        *,
-        external_account_id: str,
-        mode: ExecutionMode,
-        excluded_intent_id: str,
-    ) -> bool:
+    def _has_other_unresolved_intents(self, intent: BrokerOrderIntent) -> bool:
         if self.intent_ledger is None:
             return True
         try:
-            unresolved = self.intent_ledger.list_intents(
-                external_account_id=external_account_id,
-                mode=mode,
-                states=RECONCILIATION_STATES,
-                limit=None,
+            unresolved = self.intent_ledger.has_unresolved_intents(
+                external_account_id=intent.external_account_id,
+                mode=intent.mode,
+                exclude_order_intent_id=intent.id,
+                exclude_action_intent_id=intent.trade_action_intent_id,
             )
         except Exception as exc:
             raise OrderAuthorizationError(
                 "manual_entry_intent_state_unavailable",
                 "Unresolved broker-intent state could not be verified; manual entry is blocked.",
             ) from exc
-        if not isinstance(unresolved, list):
-            # A real ledger always returns a list.  A missing/invalid read must
-            # fail closed instead of allowing a manual broker mutation.
-            return True
-        return any(intent.id != excluded_intent_id for intent in unresolved)
-
-    def _working_order_reservation(self, request: CreateOrderRequest) -> Decimal:
-        try:
-            working_orders = self.orders.list_orders(
-                external_account_id=request.external_account_id,
-                mode=request.mode,
-                symbol=request.symbol,
-                statuses={
-                    OrderStatus.CREATED,
-                    OrderStatus.SUBMITTED,
-                    OrderStatus.PARTIALLY_FILLED,
-                },
-            )
-        except Exception as exc:
-            raise OrderAuthorizationError(
-                "manual_entry_reservation_unavailable",
-                "Working-order reservation evidence is unavailable; manual entry is blocked.",
-            ) from exc
-        if not isinstance(working_orders, list):
-            raise OrderAuthorizationError(
-                "manual_entry_reservation_unavailable",
-                "Working-order reservation evidence is unavailable; manual entry is blocked.",
-            )
-        reserved = sum(
-            (Decimal(order.quantity) for order in working_orders if order.side == request.side),
-            start=Decimal("0"),
-        )
-        return reserved
-
-    def _working_order_reservation_for_order(self, order: Order) -> Decimal:
-        try:
-            working_orders = self.orders.list_orders(
-                external_account_id=order.external_account_id,
-                mode=order.mode,
-                symbol=order.symbol,
-                statuses={
-                    OrderStatus.CREATED,
-                    OrderStatus.SUBMITTED,
-                    OrderStatus.PARTIALLY_FILLED,
-                },
-            )
-        except Exception as exc:
-            raise OrderAuthorizationError(
-                "manual_entry_reservation_unavailable",
-                "Working-order reservation evidence is unavailable; replacement is blocked.",
-            ) from exc
-        if not isinstance(working_orders, list):
-            raise OrderAuthorizationError(
-                "manual_entry_reservation_unavailable",
-                "Working-order reservation evidence is unavailable; replacement is blocked.",
-            )
-        return sum(
-            (
-                Decimal(candidate.quantity)
-                for candidate in working_orders
-                if candidate.id != order.id and candidate.side == order.side
-            ),
-            start=Decimal("0"),
-        )
-
-    def _working_order_reserved_notional(self, request: CreateOrderRequest) -> Decimal:
-        try:
-            working_orders = self.orders.list_orders(
-                external_account_id=request.external_account_id,
-                mode=request.mode,
-                symbol=request.symbol,
-                statuses={
-                    OrderStatus.CREATED,
-                    OrderStatus.SUBMITTED,
-                    OrderStatus.PARTIALLY_FILLED,
-                },
-            )
-        except Exception as exc:
-            raise OrderAuthorizationError(
-                "manual_entry_reservation_unavailable",
-                "Working-order reservation evidence is unavailable; manual entry is blocked.",
-            ) from exc
-        if not isinstance(working_orders, list):
-            raise OrderAuthorizationError(
-                "manual_entry_reservation_unavailable",
-                "Working-order reservation evidence is unavailable; manual entry is blocked.",
-            )
-        multiplier = Decimal("100") if request.asset_type == AssetType.OPTION else Decimal("1")
-        reserved = Decimal("0")
-        for candidate in working_orders:
-            if candidate.side != request.side:
-                continue
-            price = candidate.limit_price if candidate.limit_price is not None else candidate.stop_price
-            if price is None or price <= Decimal("0"):
-                raise OrderAuthorizationError(
-                    "manual_entry_reservation_unbounded",
-                    "An existing working order has unbounded exposure; manual entry is blocked.",
-                )
-            reserved += Decimal(candidate.quantity) * price * multiplier
-        return reserved
-
-    def _working_order_reserved_notional_for_order(self, order: Order) -> Decimal:
-        try:
-            working_orders = self.orders.list_orders(
-                external_account_id=order.external_account_id,
-                mode=order.mode,
-                symbol=order.symbol,
-                statuses={
-                    OrderStatus.CREATED,
-                    OrderStatus.SUBMITTED,
-                    OrderStatus.PARTIALLY_FILLED,
-                },
-            )
-        except Exception as exc:
-            raise OrderAuthorizationError(
-                "manual_entry_reservation_unavailable",
-                "Working-order reservation evidence is unavailable; replacement is blocked.",
-            ) from exc
-        if not isinstance(working_orders, list):
-            raise OrderAuthorizationError(
-                "manual_entry_reservation_unavailable",
-                "Working-order reservation evidence is unavailable; replacement is blocked.",
-            )
-        multiplier = Decimal("100") if order.asset_type == AssetType.OPTION else Decimal("1")
-        reserved = Decimal("0")
-        for candidate in working_orders:
-            if candidate.id == order.id or candidate.side != order.side:
-                continue
-            price = candidate.limit_price if candidate.limit_price is not None else candidate.stop_price
-            if price is None or price <= Decimal("0"):
-                raise OrderAuthorizationError(
-                    "manual_entry_reservation_unbounded",
-                    "An existing working order has unbounded exposure; replacement is blocked.",
-                )
-            reserved += Decimal(candidate.quantity) * price * multiplier
-        return reserved
+        return unresolved is not False
 
     def _run_broker_mutation(
         self,
         intent_id: str,
+        order: Order,
         mutation: Callable[[], BrokerOrderSnapshot],
     ) -> BrokerOrderSnapshot:
         if self.intent_ledger is None:
             raise RuntimeError("Trading intent ledger is unavailable.")
         self.intent_ledger.mark_submitting(intent_id)
         try:
+            require_bound_account(self.settings, order.external_account_id, order.mode)
             snapshot = mutation()
         except (LongbridgeConfigurationError, LongbridgeDependencyError) as exc:
             self.intent_ledger.mark_rejected(intent_id, str(exc))
@@ -1301,11 +1172,50 @@ class OrderService:
             self._mark_unknown_safely(intent_id, exc)
             raise TradingIntentOutcomeUnknownError(intent_id) from exc
 
+    @classmethod
+    def _consistent_observation(cls, rows: list[BrokerOrderSnapshot]) -> BrokerOrderSnapshot | None:
+        """Merge status progress only when every source agrees on order identity."""
+        fingerprints = {
+            (
+                row.symbol, row.mode, row.side, row.order_type, row.time_in_force, row.quantity,
+                row.limit_price, row.stop_price, cls._snapshot_remark(row),
+            )
+            for row in rows
+        }
+        if len(fingerprints) != 1:
+            return None
+        if len(rows) == 1:
+            return rows[0]
+        states = {(row.status, row.executed_quantity, row.executed_price) for row in rows}
+        if len(states) == 1:
+            return max(rows, key=lambda row: cls._as_utc(row.updated_at) if row.updated_at else datetime.min.replace(tzinfo=timezone.utc))
+        if any(row.updated_at is None for row in rows):
+            return None
+        ordered = sorted(rows, key=lambda row: cls._as_utc(row.updated_at))
+        for older, newer in zip(ordered, ordered[1:]):
+            if older.executed_quantity > newer.executed_quantity:
+                return None
+            terminal = older.status in {OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED}
+            if terminal or cls._as_utc(older.updated_at) == cls._as_utc(newer.updated_at):
+                if (older.status, older.executed_quantity, older.executed_price) != (
+                    newer.status, newer.executed_quantity, newer.executed_price
+                ):
+                    return None
+        return ordered[-1]
+
     @staticmethod
     def _snapshot_matches_intent(
         intent: BrokerOrderIntent,
         snapshot: BrokerOrderSnapshot,
     ) -> bool:
+        if snapshot.mode != intent.mode:
+            return False
+        if intent.external_order_id and snapshot.external_order_id != intent.external_order_id:
+            return False
+        if intent.request_payload.get("symbol") and intent.request_payload["symbol"] != snapshot.symbol:
+            return False
+        if intent.request_payload.get("side") and intent.request_payload["side"] != snapshot.side.value:
+            return False
         if intent.operation == TradingOperation.CANCEL:
             expected_external_id = OrderService._known_external_order_id(intent)
             return bool(
@@ -1337,11 +1247,6 @@ class OrderService:
             return True
         remark = OrderService._snapshot_remark(snapshot)
         if not remark or intent.broker_marker not in remark:
-            return False
-        if payload.get("symbol") and payload["symbol"] != snapshot.symbol:
-            return False
-        expected_side = payload.get("side")
-        if expected_side and expected_side != snapshot.side.value:
             return False
         expected_order_type = payload.get("order_type")
         if expected_order_type and expected_order_type != snapshot.order_type.value:
@@ -1420,6 +1325,8 @@ class OrderService:
                 raise ValueError(f"Intent '{intent.id}' has no target order id.")
             local_order = self._get_order_or_raise(intent.target_order_id)
             order = self._order_with_remote_snapshot(local_order, snapshot)
+        if order.external_account_id != intent.external_account_id or order.mode != intent.mode:
+            raise LongbridgeIntegrationError("Reconciliation conflicts with the local order account or mode.")
         audit_event = self._build_order_audit_event(
             order,
             action=f"paper_order_{intent.operation.value}_reconciled",

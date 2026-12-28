@@ -306,6 +306,51 @@ async function runFrontendStateBrowserChecks({ page, timeoutMs, setRecoveryMode,
     original_idempotency_key_cleared: true,
   };
 
+  const lookupPattern = "**/ops/trade-action-status?**";
+  let terminal = false;
+  let exactKey = "";
+  const lookupRoute = async (route) => {
+    const url = new URL(route.request().url());
+    const key = route.request().headers()["idempotency-key"];
+    if (url.searchParams.get("external_account_id") !== PRIMARY_ACCOUNT ||
+        url.searchParams.get("mode") !== "paper" || key !== exactKey) {
+      return route.fulfill({status: 404, json: {detail: "Unknown fixture scope."}});
+    }
+    return route.fulfill({json: {
+      external_account_id: PRIMARY_ACCOUNT, mode: "paper", id: "recovered-action",
+      idempotency_key: key, state: terminal ? "persisted" : "submitting",
+    }});
+  };
+  await page.route(lookupPattern, lookupRoute);
+  try {
+    await page.evaluate(() => {
+      window.__transportFailure = window.runConfirmedBrokerMutation({
+        actionKey: "timeout-no-id", requestSignature: "timeout-signature",
+        confirmation: {title:"Transport fixture", summary:"No HTTP mutation", details:{}},
+      }, async () => { throw new TypeError("Network response lost"); }).catch((e) => e.code);
+    });
+    await page.waitForSelector("#trade-confirm-dialog[open]");
+    await page.click("#trade-confirm-accept");
+    const code = await page.evaluate(() => window.__transportFailure);
+    exactKey = await page.evaluate(() => state.unknownMutationLocks[state.selectedAccountId]?.[0]?.idempotency_key);
+    if (!exactKey || code !== "order_outcome_unknown") throw new Error("Lost response did not retain the original key.");
+    await page.reload({ waitUntil: "load" });
+    await waitFor(() => page.evaluate(() => state.coreDataHealthy && state.unresolvedTradingIntents.some(
+      (intent) => intent.lookup_by_key === true)), timeoutMs, "unconfirmed dispatch after reload");
+    const blocked = await page.evaluate(() => window.runConfirmedBrokerMutation({
+      actionKey: "timeout-other", requestSignature: "must-not-send", confirmation: {},
+    }, async () => { throw new Error("Other action must stay blocked."); }));
+    if (!blocked.blocked) throw new Error("Unknown transport result allowed another action.");
+    terminal = true;
+    await refreshClear(page, setRecoveryMode, timeoutMs);
+    await waitFor(() => page.evaluate(() => !state.unresolvedTradingIntents.length &&
+      !window.sessionStorage.getItem("stocks-tool-idempotency:LBPT10087357:timeout-no-id")),
+      timeoutMs, "key-scoped terminal recovery");
+    evidence.transport_failure_recovery = { restored: true, other_action_blocked: true, cleared: true };
+  } finally {
+    await page.unroute(lookupPattern, lookupRoute);
+  }
+
   if (mutationRequests.length !== initialMutationCount) {
     throw new Error(`M6 fake mutation checks observed HTTP mutation requests: ${JSON.stringify(mutationRequests.slice(initialMutationCount))}`);
   }

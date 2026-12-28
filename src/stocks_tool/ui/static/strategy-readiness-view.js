@@ -146,6 +146,16 @@
     node("strategy-canary-button")?.setAttribute("title", ui().text("Canary 需要单独批准。", "Canary requires separate approval."));
     ui().subscribe((event) => {
       if (event.type === "workspace" && event.workspace === "strategy") void load();
+      if (event.type === "account-state" && event.payload?.reason === "empty") {
+        ++readinessToken;
+        ++loadToken;
+        riskPayload = null;
+        renderRisk();
+        renderExplanation();
+        const evaluation = node("strategy-evaluation-status");
+        if (evaluation) evaluation.textContent = "";
+        return;
+      }
       if (event.type === "account-state" && ui().getWorkspace() === "strategy") void load();
     });
     renderRisk();

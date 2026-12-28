@@ -781,11 +781,19 @@ class _StrategyAlgorithm(QCAlgorithm):
         holding.  This performs no order submission and does not touch order
         group state.
         """
+        # LEAN set_holdings replaces the current inventory. Seed once for
+        # each symbol, using the same cost basis charged to initial cash.
+        # Acquisition fees were already deducted separately in _load_request.
+        inventory = {}
         for lot in self._initial_lots:
-            symbol = str(lot.get("symbol", "")).upper()
+            symbol = str(lot["symbol"]).strip().upper()
+            shares = Decimal(str(lot["quantity"]))
+            quantity, cost = inventory.get(symbol, (Decimal(0), Decimal(0)))
+            inventory[symbol] = (quantity + shares, cost + shares * Decimal(str(lot["acquisition_price"])))
+        for symbol, (quantity, cost) in inventory.items():
             security_symbol = securities_by_symbol[symbol]
             security = self.securities[security_symbol]
-            price = float(lot["acquisition_price"])
+            price = float(cost / quantity)
             seed_bar = TradeBar(
                 self.time,
                 security.symbol,
@@ -799,7 +807,7 @@ class _StrategyAlgorithm(QCAlgorithm):
             security.set_market_price(seed_bar)
             self.portfolio[security_symbol].set_holdings(
                 average_price=price,
-                quantity=float(lot["quantity"]),
+                quantity=float(quantity),
             )
 
     def _param(self, name, default):
@@ -909,6 +917,11 @@ class _StrategyAlgorithm(QCAlgorithm):
         self.set_runtime_statistic("Pending Order Groups", str(len(self._pending_groups)))
         self.set_runtime_statistic("Unhedged Order Groups", str(len(self._unhedged_groups)))
         self.set_runtime_statistic("Blocked Partial Symbols", ",".join(sorted(self._blocked_symbols)) or "none")
+        if self._formal and (self._pending_groups or self._unhedged_groups or self._blocked_symbols):
+            raise RuntimeError(
+                f"formal strategy has incomplete order groups: pending={len(self._pending_groups)}, "
+                f"unhedged={len(self._unhedged_groups)}, blocked={len(self._blocked_symbols)}"
+            )
         if self._formal and (
             (getattr(self, "_requires_daily_quality", False) and self._quality["daily_bars_seen"] < 50)
             or self._quality["option_quotes_seen"] == 0

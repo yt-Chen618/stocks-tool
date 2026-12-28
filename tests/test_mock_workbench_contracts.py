@@ -157,3 +157,15 @@ def test_demo_readiness_never_substitutes_a_different_symbol():
         assert result["preferred_symbol"] is None
         assert result["previews"] == []
         assert "AAPL.US" in result["next_action"]
+
+
+def test_session_gate_reads_preview_and_controls_from_mock_only():
+    with TestClient(create_app()) as client:
+        query = {"external_account_id": ACCOUNT, "mode": "paper"}
+        controls = client.get("/strategies/controls", params=query)
+        assert controls.status_code == 200 and controls.json()["live_trading_enabled"] is False
+        preview = client.get("/strategies/bull-put/preview", params={**query, "symbol": "QQQ.US"})
+        assert preview.status_code == 200 and preview.json()["candidate_token"] == "mock-qqq-candidate-token"
+        other = client.get("/strategies/bull-put/preview", params={**query, "symbol": "SMH.US"})
+        assert not other.json()["eligible"] and other.json()["symbol"] == "SMH.US"
+        assert client.get("/strategies/controls", params={**query, "mode": "live"}).status_code == 404

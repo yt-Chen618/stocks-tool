@@ -1848,7 +1848,7 @@ def test_covered_call_roll_closes_old_call_before_same_day_gate_blocks_new_sell(
     audit_events = Mock()
     service = build_service(
         snapshot=snapshot,
-        experiments=FakeExperiments(proposal),
+        experiments=FakeExperiments([_executed_source(proposal), proposal]),
         order_service=order_service,
         audit_events=audit_events,
     )
@@ -1890,6 +1890,7 @@ def test_covered_call_roll_execute_waits_when_buyback_does_not_fill() -> None:
         rationale="Approved roll proposal.",
         status=StrategyProposalStatus.APPROVED,
         candidate_payload={
+            "source_proposal_id": "source-proposal",
             "roll_from": {
                 "underlying_symbol": "UNH.US",
                 "expiration_date": "2026-06-26",
@@ -1934,7 +1935,7 @@ def test_covered_call_roll_execute_waits_when_buyback_does_not_fill() -> None:
         created_at=NOW,
         updated_at=NOW,
     )
-    experiments = FakeExperiments(proposal)
+    experiments = FakeExperiments([_executed_source(proposal), proposal])
     order_service = Mock()
     order_service.submit_order.return_value = Order(
         id="buyback-order-1",
@@ -2905,3 +2906,44 @@ def test_covered_call_lifecycle_reconcile_executes_filled_roll_sell() -> None:
     assert experiments.updated_statuses["proposal-1"] == StrategyProposalStatus.ROLLED
     assert experiments.updated_statuses["proposal-2"] == StrategyProposalStatus.EXECUTED
     order_service.submit_order.assert_not_called()
+
+
+def _executed_source(roll):
+    return roll.model_copy(update={
+        "id": roll.candidate_payload["source_proposal_id"],
+        "status": StrategyProposalStatus.EXECUTED,
+        "proposed_action": "sell_covered_call",
+        "candidate_payload": roll.candidate_payload["roll_from"],
+    })
+
+
+@pytest.mark.parametrize("issue", ["missing", "closed", "account", "contract", "quantity"])
+def test_roll_cannot_buy_a_missing_or_inconsistent_source(issue):
+    roll = build_roll_proposal()
+    source = _executed_source(roll)
+    if issue == "closed":
+        source.status = StrategyProposalStatus.CLOSED
+    if issue == "account":
+        source.external_account_id = "other"
+    if issue == "contract":
+        source.candidate_payload = {**source.candidate_payload, "call_symbol": "UNH260626C100000.US"}
+    if issue == "quantity":
+        source.candidate_payload = {**source.candidate_payload, "contracts": 2}
+    orders = Mock()
+    service = build_service(
+        experiments=FakeExperiments([roll] if issue == "missing" else [roll, source]),
+        order_service=orders,
+    )
+    with pytest.raises(ValueError, match="source"):
+        service.execute_approved_roll_proposal(
+            roll.id, ExecuteCoveredCallRollProposalRequest(buyback_limit_price=Decimal("1"))
+        )
+    orders.submit_order.assert_not_called()
+
+
+def test_existing_active_roll_prevents_creating_a_second_roll_for_same_source():
+    roll = build_roll_proposal()
+    source = _executed_source(roll)
+    service = build_service(experiments=FakeExperiments([source, roll]))
+    with pytest.raises(ValueError, match="active roll"):
+        service.create_roll_proposal(source.id, CreateCoveredCallRollProposalRequest(as_of=NOW))

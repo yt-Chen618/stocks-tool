@@ -20,6 +20,35 @@ from stocks_tool.domain.pagination import (
 from stocks_tool.ports.repository import JournalRepository
 
 
+def journal_mode_matches(mode: ExecutionMode):
+    direct_order = exists(
+        select(OrderRecord.id)
+        .join(BrokerAccountRecord, OrderRecord.broker_account_id == BrokerAccountRecord.id)
+        .where(
+            OrderRecord.id == JournalEntryRecord.order_id,
+            OrderRecord.execution_mode == mode.value,
+            BrokerAccountRecord.external_account_id == JournalEntryRecord.external_account_id,
+        )
+    )
+    execution_order = exists(
+        select(ExecutionRecord.id)
+        .join(OrderRecord, ExecutionRecord.order_id == OrderRecord.id)
+        .join(BrokerAccountRecord, OrderRecord.broker_account_id == BrokerAccountRecord.id)
+        .where(
+            ExecutionRecord.id == JournalEntryRecord.execution_id,
+            ExecutionRecord.external_account_id == JournalEntryRecord.external_account_id,
+            OrderRecord.execution_mode == mode.value,
+            BrokerAccountRecord.external_account_id == JournalEntryRecord.external_account_id,
+        )
+    )
+    standalone_mode = and_(
+        JournalEntryRecord.order_id.is_(None),
+        JournalEntryRecord.execution_id.is_(None),
+        JournalEntryRecord.execution_mode == mode.value,
+    )
+    return or_(direct_order, execution_order, standalone_mode)
+
+
 class SQLAlchemyJournalRepository(JournalRepository):
     def __init__(self, session: Session) -> None:
         self.session = session
@@ -151,32 +180,7 @@ class SQLAlchemyJournalRepository(JournalRepository):
         if mode is None:
             return query
 
-        direct_order = exists(
-            select(OrderRecord.id)
-            .join(BrokerAccountRecord, OrderRecord.broker_account_id == BrokerAccountRecord.id)
-            .where(
-                OrderRecord.id == JournalEntryRecord.order_id,
-                OrderRecord.execution_mode == mode.value,
-                BrokerAccountRecord.external_account_id == JournalEntryRecord.external_account_id,
-            )
-        )
-        execution_order = exists(
-            select(ExecutionRecord.id)
-            .join(OrderRecord, ExecutionRecord.order_id == OrderRecord.id)
-            .join(BrokerAccountRecord, OrderRecord.broker_account_id == BrokerAccountRecord.id)
-            .where(
-                ExecutionRecord.id == JournalEntryRecord.execution_id,
-                ExecutionRecord.external_account_id == JournalEntryRecord.external_account_id,
-                OrderRecord.execution_mode == mode.value,
-                BrokerAccountRecord.external_account_id == JournalEntryRecord.external_account_id,
-            )
-        )
-        standalone_mode = and_(
-            JournalEntryRecord.order_id.is_(None),
-            JournalEntryRecord.execution_id.is_(None),
-            JournalEntryRecord.execution_mode == mode.value,
-        )
-        return query.where(or_(direct_order, execution_order, standalone_mode))
+        return query.where(journal_mode_matches(mode))
 
     @staticmethod
     def _apply_entry(record: JournalEntryRecord, entry: JournalEntry) -> None:

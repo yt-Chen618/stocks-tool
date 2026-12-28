@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -410,7 +410,7 @@ def get_research_case(
         raise  # pragma: no cover
 
 
-def _range_start(range_name: str, end: datetime) -> datetime:
+def _range_days(range_name: str) -> int:
     normalized = range_name.strip().lower()
     if normalized in {"7d", "7day", "week"}:
         days = 7
@@ -425,7 +425,7 @@ def _range_start(range_name: str, end: datetime) -> datetime:
             status_code=422,
             detail={"code": "research_timeline_range_invalid", "range": range_name},
         )
-    return end - timedelta(days=days)
+    return days
 
 
 def _timeline_symbols(symbol: str | None, symbols: list[str] | None) -> list[str]:
@@ -454,14 +454,13 @@ def get_research_event_timeline(
     cursor: str | None = Query(default=None, max_length=4096),
     service: ResearchRecordsService = Depends(get_research_record_service),
 ) -> ResearchTimelinePage:
-    end_value = end or datetime.now(timezone.utc)
-    start_value = start or _range_start(range_name, end_value)
     try:
         return service.get_event_timeline_page(
             external_account_id=external_account_id,
             mode=_mode(mode),
-            start=start_value,
-            end=end_value,
+            start=start,
+            end=end,
+            range_days=_range_days(range_name) if start is None else 30,
             symbols=_timeline_symbols(symbol, symbols),
             limit=limit,
             cursor=cursor,

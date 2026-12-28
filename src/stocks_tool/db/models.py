@@ -422,6 +422,7 @@ class OrderRecord(TimestampMixin, Base):
         ),
         Index("ix_orders_broker_account_created_id", "broker_account_id", "created_at", "id"),
         Index("ix_orders_account_status_updated", "broker_account_id", "status", "updated_at"),
+        Index("ix_orders_reservation_scope", "broker_account_id", "execution_mode", "exposure_changed_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
@@ -459,6 +460,9 @@ class OrderRecord(TimestampMixin, Base):
     option_right: Mapped[str | None] = mapped_column(String(8))
     raw_payload: Mapped[dict | None] = mapped_column(JSONB)
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    exposure_changed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(),
+    )
 
     broker_account: Mapped[BrokerAccountRecord | None] = relationship()
     trade_plan: Mapped[TradePlanRecord | None] = relationship()
@@ -664,6 +668,7 @@ class PreOpenAssessmentRunRecord(TimestampMixin, Base):
             "target_session_date",
             name="uq_pre_open_assessment_runs_account_strategy_session_date",
         ),
+        Index("ix_pre_open_timeline", "external_account_id", "analyzed_at", "id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
@@ -680,6 +685,7 @@ class PreOpenAssessmentRunRecord(TimestampMixin, Base):
     )
     external_account_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     target_session_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    analyzed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     assessment_payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
     checkpoints_payload: Mapped[list | None] = mapped_column(JSONB)
     review_status: Mapped[str] = mapped_column(

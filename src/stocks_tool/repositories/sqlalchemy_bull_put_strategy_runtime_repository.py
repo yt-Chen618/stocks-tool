@@ -45,7 +45,7 @@ class SQLAlchemyBullPutStrategyRuntimeRepository(BullPutStrategyRuntimeRepositor
                 BullPutStrategyRuntimeRecord.strategy_id == strategy_id,
                 BullPutStrategyRuntimeRecord.execution_mode == mode.value,
             )
-            .with_for_update()
+            .with_for_update().execution_options(populate_existing=True)
         ).scalar_one_or_none()
         return self._to_domain(record) if record is not None else None
 
@@ -53,14 +53,16 @@ class SQLAlchemyBullPutStrategyRuntimeRepository(BullPutStrategyRuntimeRepositor
         self,
         state: BullPutStrategyRuntimeState,
     ) -> BullPutStrategyRuntimeState:
-        record = self.session.get(BullPutStrategyRuntimeRecord, state.id)
+        record = self.session.get(
+            BullPutStrategyRuntimeRecord, state.id, with_for_update=True, populate_existing=True,
+        )
         if record is None:
             record = self.session.execute(
                 select(BullPutStrategyRuntimeRecord).where(
                     BullPutStrategyRuntimeRecord.external_account_id == state.external_account_id,
                     BullPutStrategyRuntimeRecord.strategy_id == state.strategy_id,
                     BullPutStrategyRuntimeRecord.execution_mode == state.mode.value,
-                )
+                ).with_for_update().execution_options(populate_existing=True)
             ).scalar_one_or_none()
         elif (
             record.external_account_id != state.external_account_id
@@ -74,6 +76,17 @@ class SQLAlchemyBullPutStrategyRuntimeRepository(BullPutStrategyRuntimeRepositor
         if record is None:
             record = BullPutStrategyRuntimeRecord(id=state.id)
             self.session.add(record)
+        elif record.current_session_date is not None and (
+            state.current_session_date is None or state.current_session_date <= record.current_session_date
+        ):
+            # Only the atomic close command posts PnL. A stale scan/review
+            # must not undo that posting or roll a later trading day back.
+            state = state.model_copy(update={
+                "current_session_date": record.current_session_date,
+                "daily_realized_pnl": record.daily_realized_pnl,
+                "daily_entry_count": max(state.daily_entry_count, record.daily_entry_count)
+                if state.current_session_date == record.current_session_date else record.daily_entry_count,
+            })
         self._apply_state(record, state)
         self.session.commit()
         self.session.refresh(record)

@@ -13,7 +13,7 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from stocks_tool.db.models import (
@@ -26,8 +26,9 @@ from stocks_tool.db.models import (
     StrategyProposalRecord,
     StrategyRunRecord,
 )
-from stocks_tool.domain.option_symbols import parse_us_option_symbol
+from stocks_tool.domain.option_symbols import parse_us_option_symbol, position_contract_multiplier
 from stocks_tool.domain.enums import ExecutionMode
+from stocks_tool.repositories.sqlalchemy_journal_repository import journal_mode_matches
 
 
 DEFAULT_MAX_POINTS = 500
@@ -36,7 +37,6 @@ MAX_MAX_POINTS = 2_000
 # SQL row sampling was added.  It is no longer used as a history truncation
 # limit; requested chart points bound the sampled rows instead.
 SNAPSHOT_QUERY_LIMIT = MAX_MAX_POINTS
-ACTIVITY_LIMIT = 200
 EVIDENCE_ID_LIMIT = 100
 STALE_AFTER = timedelta(hours=24)
 ACTIVE_COVERED_CALL_STATUSES = ("pending", "approved", "executed")
@@ -1010,7 +1010,7 @@ class PortfolioAnalyticsService:
                 )
                 unavailable.append(weight_unavailable)
             position = item["metadata"]
-            contract_multiplier, contract_units, contract_unavailable = self._option_contract_metadata(
+            contract_multiplier, _, contract_unavailable = self._option_contract_metadata(
                 position,
                 symbol=symbol,
                 asset_type=asset_type,
@@ -1036,7 +1036,7 @@ class PortfolioAnalyticsService:
                     ),
                     option_right=getattr(position, "option_right", None),
                     contract_multiplier=contract_multiplier,
-                    contract_units=contract_units,
+                    contract_units=abs(item["quantity"]) * contract_multiplier if contract_multiplier else None,
                     contract_metadata_unavailable=contract_unavailable,
                     position_ids=item["position_ids"],
                 )
@@ -1066,7 +1066,13 @@ class PortfolioAnalyticsService:
                     reason="The option symbol could not be parsed, so contract units are not estimated.",
                 ),
             )
-        multiplier = Decimal("100")
+        raw = getattr(position, "raw_payload", None) or {}
+        multiplier = position_contract_multiplier(parsed, raw.get("contract_multiplier"))
+        if multiplier is None:
+            return None, None, PortfolioUnavailable(
+                code="option_contract_multiplier_unavailable",
+                reason="An adjusted or invalid multiplier cannot be inferred from the symbol.",
+            )
         return multiplier, abs(Decimal(position.quantity)) * multiplier, None
 
     def _concentrations(
@@ -1421,127 +1427,70 @@ class PortfolioAnalyticsService:
         *,
         max_items: int = EVIDENCE_ID_LIMIT,
     ) -> PortfolioLinks:
-        strategy_proposals = self.session.execute(
-            select(StrategyProposalRecord.id)
-            .where(
-                StrategyProposalRecord.external_account_id == account_id,
-                StrategyProposalRecord.execution_mode == mode.value,
-            )
-            .order_by(StrategyProposalRecord.updated_at.desc(), StrategyProposalRecord.id.desc())
-            .limit(ACTIVITY_LIMIT)
-        ).scalars().all()
-        strategy_runs = self.session.execute(
-            select(StrategyRunRecord.id)
-            .where(
-                StrategyRunRecord.external_account_id == account_id,
-                StrategyRunRecord.execution_mode == mode.value,
-            )
-            .order_by(StrategyRunRecord.created_at.desc(), StrategyRunRecord.id.desc())
-            .limit(ACTIVITY_LIMIT)
-        ).scalars().all()
-        spreads = self.session.execute(
-            select(BullPutSpreadRecord.id)
-            .where(
-                BullPutSpreadRecord.external_account_id == account_id,
-                BullPutSpreadRecord.execution_mode == mode.value,
-            )
-            .order_by(BullPutSpreadRecord.updated_at.desc(), BullPutSpreadRecord.id.desc())
-            .limit(ACTIVITY_LIMIT)
-        ).scalars().all()
+        truncated = False
 
-        orders_query = (
-            select(OrderRecord)
-            .join(
-                # broker_account_id is the authoritative local account link.
-                # Use external account as a second guard when the link exists.
-                OrderRecord.broker_account,
+        def ids(query) -> list[str]:
+            nonlocal truncated
+            values = self.session.scalars(query.limit(max_items + 1)).all()
+            truncated |= len(values) > max_items
+            return [str(value) for value in values[:max_items]]
+
+        def strategy_ids(record, date_column) -> list[str]:
+            return ids(
+                select(record.id).where(
+                    record.external_account_id == account_id, record.execution_mode == mode.value,
+                ).order_by(date_column.desc(), record.id.desc())
             )
-            .where(
-                OrderRecord.execution_mode == mode.value,
-                OrderRecord.broker_account.has(external_account_id=account_id),
-            )
+
+        order_scope = (
+            OrderRecord.execution_mode == mode.value,
+            OrderRecord.broker_account.has(external_account_id=account_id),
+        )
+        orders = ids(
+            select(OrderRecord.id).where(*order_scope)
             .order_by(OrderRecord.created_at.desc(), OrderRecord.id.desc())
-            .limit(ACTIVITY_LIMIT)
         )
-        orders = list(self.session.execute(orders_query).scalars().all())
-        order_ids = [str(item.id) for item in orders[:max_items]]
-
-        executions = []
-        if order_ids:
-            executions = list(
-                self.session.execute(
-                    select(ExecutionRecord)
-                    .join(OrderRecord, ExecutionRecord.order_id == OrderRecord.id)
-                    .where(
-                        ExecutionRecord.external_account_id == account_id,
-                        OrderRecord.execution_mode == mode.value,
-                        ExecutionRecord.order_id.in_(order_ids),
-                    )
-                    .order_by(ExecutionRecord.created_at.desc(), ExecutionRecord.id.desc())
-                    .limit(ACTIVITY_LIMIT)
-                ).scalars().all()
-            )
-        execution_ids = [str(item.id) for item in executions[:max_items]]
-
-        journal_rows = list(
-            self.session.execute(
-                select(JournalEntryRecord)
-                .where(JournalEntryRecord.external_account_id == account_id)
-                .order_by(JournalEntryRecord.created_at.desc(), JournalEntryRecord.id.desc())
-                .limit(ACTIVITY_LIMIT)
-            ).scalars().all()
+        executions = ids(
+            select(ExecutionRecord.id)
+            .join(OrderRecord, ExecutionRecord.order_id == OrderRecord.id)
+            .where(ExecutionRecord.external_account_id == account_id, *order_scope)
+            .order_by(ExecutionRecord.created_at.desc(), ExecutionRecord.id.desc())
         )
-        journal_ids: list[str] = []
-        journal_ids_unscoped: list[str] = []
-        journal_unavailable: list[PortfolioUnavailable] = []
-        foreign_mode_journals = 0
-        for journal in journal_rows:
-            linked_mode = None
-            if journal.order_id:
-                linked_mode = self.session.execute(
-                    select(OrderRecord.execution_mode).where(OrderRecord.id == journal.order_id)
-                ).scalar_one_or_none()
-            elif journal.execution_id:
-                linked_mode = self.session.execute(
-                    select(OrderRecord.execution_mode)
-                    .join(ExecutionRecord, ExecutionRecord.order_id == OrderRecord.id)
-                    .where(ExecutionRecord.id == journal.execution_id)
-                ).scalar_one_or_none()
-            if linked_mode == mode.value:
-                if len(journal_ids) < max_items:
-                    journal_ids.append(str(journal.id))
-            elif linked_mode is None:
-                if len(journal_ids_unscoped) < max_items:
-                    journal_ids_unscoped.append(str(journal.id))
-            else:
-                foreign_mode_journals += 1
-        if journal_ids_unscoped:
-            journal_unavailable.append(
-                PortfolioUnavailable(
-                    code="journal_mode_unavailable",
-                    reason="Some journal entries have no order or execution with a verifiable execution mode.",
-                )
-            )
-        if foreign_mode_journals:
-            journal_unavailable.append(
-                PortfolioUnavailable(
-                    code="journal_foreign_mode_excluded",
-                    reason="Journal entries linked to another execution mode were excluded from this read model.",
-                )
-            )
+        journals = select(JournalEntryRecord.id).where(
+            JournalEntryRecord.external_account_id == account_id
+        ).order_by(JournalEntryRecord.created_at.desc(), JournalEntryRecord.id.desc())
+        journal_ids = ids(journals.where(journal_mode_matches(mode)))
+        unscoped = and_(
+            JournalEntryRecord.order_id.is_(None),
+            JournalEntryRecord.execution_id.is_(None),
+            JournalEntryRecord.execution_mode.is_(None),
+        )
+        unknown_ids = ids(journals.where(unscoped))
+        unavailable: list[PortfolioUnavailable] = []
+        if unknown_ids:
+            unavailable.append(PortfolioUnavailable(
+                code="journal_mode_unavailable",
+                reason="Some standalone journals have no verifiable execution mode.",
+            ))
+        other_mode = ExecutionMode.LIVE if mode == ExecutionMode.PAPER else ExecutionMode.PAPER
+        if self.session.scalar(journals.where(journal_mode_matches(other_mode)).limit(1)):
+            unavailable.append(PortfolioUnavailable(
+                code="journal_foreign_mode_excluded",
+                reason="Journal entries linked to another execution mode were excluded from this read model.",
+            ))
+        proposals = strategy_ids(StrategyProposalRecord, StrategyProposalRecord.updated_at)
+        runs = strategy_ids(StrategyRunRecord, StrategyRunRecord.created_at)
+        spreads = strategy_ids(BullPutSpreadRecord, BullPutSpreadRecord.updated_at)
         return PortfolioLinks(
-            orders=order_ids,
-            executions=execution_ids,
+            orders=orders,
+            executions=executions,
             journals=journal_ids,
-            journal_ids_unscoped=journal_ids_unscoped,
-            strategy_proposals=[str(item) for item in strategy_proposals[:max_items]],
-            strategy_runs=[str(item) for item in strategy_runs[:max_items]],
-            bull_put_spreads=[str(item) for item in spreads[:max_items]],
-            unavailable=journal_unavailable,
-            truncated=any(
-                len(items) >= ACTIVITY_LIMIT
-                for items in (strategy_proposals, strategy_runs, spreads, orders, executions, journal_rows)
-            ),
+            journal_ids_unscoped=unknown_ids,
+            strategy_proposals=proposals,
+            strategy_runs=runs,
+            bull_put_spreads=spreads,
+            unavailable=unavailable,
+            truncated=truncated,
         )
 
     @staticmethod

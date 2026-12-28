@@ -1,6 +1,10 @@
 # Regression Matrix
 
-Last updated: 2026-10-04
+Last updated: 2026-12-28
+
+The P0 and V8 gates check both the current Alembic revision and ORM differences. The temporary PostgreSQL concurrency gate also covers partial pre-existing order constraints, late lease holders and competing Covered Call buybacks. The recovery browser test checks an interrupted request without an intent ID across reload, including exact-key confirmation and zero HTTP writes.
+
+Each paper-session check writes to a new run directory. The parent validates the child run identifier, workflow, account, mode, target, generation window and status. A child must create its JSON report even on a zero exit code. The strict path also requires explicit read-only evidence and valid consistency checks. Use the mock server's `flat-session` for a positive synthetic control. Its default `normal` scenario contains an intentionally canceled close and must fail unattended readiness.
 
 Run the smallest relevant test first, then the broader gates before treating an optimization slice as done.
 

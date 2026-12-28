@@ -8,7 +8,7 @@ from typing import Any, Protocol
 
 from stocks_tool.domain.enums import ExecutionMode
 from stocks_tool.domain.models import PreOpenAssessmentRun
-from stocks_tool.domain.pagination import CursorError, decode_cursor, encode_cursor, normalize_page_limit
+from stocks_tool.domain.pagination import CursorError, decode_cursor_parts, encode_cursor, normalize_page_limit
 from stocks_tool.domain.research_records import (
     CopyResearchScreenRequest,
     CreateResearchScreenRequest,
@@ -84,6 +84,12 @@ class MarketEvents(Protocol):
 
 
 class PreOpenRuns(Protocol):
+    def timeline_runs(
+        self, *, external_account_id: str, start: datetime, end: datetime,
+        symbols: list[str], cursor_at: datetime | None, cursor_id: str | None, limit: int,
+    ) -> list[PreOpenAssessmentRun]:
+        ...
+
     def list_runs(self, *, external_account_id: str | None = None, limit: int | None = None) -> list[PreOpenAssessmentRun]: ...
 
 
@@ -425,17 +431,21 @@ class ResearchRecordsService:
         symbols: Collection[str] | None = None,
         limit: int = 50,
         cursor: str | None = None,
+        range_days: int = 30,
     ) -> ResearchTimelinePage:
-        """Return a bounded, keyset-like page of timeline items.
-
-        Production repositories may expose specialized page methods.  The
-        fallback still passes a bounded ``limit + 1`` to each source and never
-        uses the old unlimited timeline read.
-        """
-
+        """Merge bounded pages against a stable, account-scoped time window."""
         page_limit = normalize_page_limit(limit)
+        saved_scope, position = decode_cursor_parts(cursor, resource="research-timeline") if cursor else (None, None)
+        if saved_scope is not None and end is None:
+            try:
+                end = datetime.fromisoformat(str(saved_scope["end"]))
+            except (KeyError, ValueError) as exc:
+                raise CursorError("Invalid timeline pagination window.") from exc
         end_value = self._timestamp() if end is None else self._aware(end)
-        start_value = end_value - timedelta(days=30) if start is None else self._aware(start)
+        try:
+            start_value = end_value - timedelta(days=range_days) if start is None else self._aware(start)
+        except OverflowError as exc:
+            raise CursorError("Invalid timeline pagination window.") from exc
         self._validate_timeline_window(start_value, end_value)
         normalized_symbols = sorted(
             {
@@ -451,7 +461,8 @@ class ResearchRecordsService:
             "end": end_value.isoformat(),
             "symbols": normalized_symbols,
         }
-        position = decode_cursor(cursor, resource="research-timeline", scope=scope) if cursor else None
+        if saved_scope is not None and saved_scope != scope:
+            raise CursorError("Pagination cursor does not match this query.")
         cursor_key = self._timeline_cursor_key(position)
 
         events: list[Any] = []
@@ -481,11 +492,11 @@ class ResearchRecordsService:
 
         runs: list[PreOpenAssessmentRun] = []
         if self.pre_open_runs is not None and mode is ExecutionMode.PAPER:
-            runs = list(
-                self.pre_open_runs.list_runs(
-                    external_account_id=external_account_id,
-                    limit=page_limit + 1,
-                )
+            runs = self.pre_open_runs.timeline_runs(
+                external_account_id=external_account_id, start=start_value, end=end_value,
+                symbols=normalized_symbols, cursor_at=cursor_key[0] if cursor_key else None,
+                cursor_id=cursor_key[2] if cursor_key and cursor_key[1] == "pre_open" else None,
+                limit=page_limit + 1,
             )
 
         items: list[ResearchTimelineItem] = []
@@ -675,6 +686,8 @@ class ResearchRecordsService:
             parsed = datetime.fromisoformat(timestamp)
         except ValueError as exc:
             raise CursorError("Invalid pagination cursor position.") from exc
+        if parsed.tzinfo is None or kind not in {"market_event", "pre_open"} or not record_id:
+            raise CursorError("Invalid timeline cursor position.")
         return (parsed, kind, record_id)
 
     @staticmethod

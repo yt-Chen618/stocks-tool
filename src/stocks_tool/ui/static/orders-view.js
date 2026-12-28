@@ -47,8 +47,9 @@
     }
 
     function selectedOrder() {
-      return state.orders.find((order) => order.id === state.selectedOrderId)
+      const order = state.orders.find((item) => item.id === state.selectedOrderId)
         || (state.selectedOrderDetail?.id === state.selectedOrderId ? state.selectedOrderDetail : null);
+      return order?.external_account_id === state.selectedAccountId && order.mode === "paper" ? order : null;
     }
 
     function selectedExecution() {
@@ -366,7 +367,8 @@
     }
 
     async function cancelOrder(orderId, button = null) {
-      const order = state.orders.find((item) => item.id === orderId);
+      const order = state.orders.find((item) => item.id === orderId &&
+        item.external_account_id === state.selectedAccountId && item.mode === "paper");
       if (!order) { setStatus("Order not found in the current table.", "error"); return; }
       if (!isCancelableOrder(order)) { setStatus("This order can no longer be canceled.", "warning"); return; }
       const accountId = state.selectedAccountId;

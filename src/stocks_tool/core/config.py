@@ -246,6 +246,9 @@ class Settings(BaseSettings):
     deepseek_timeout_seconds: int = Field(default=120, ge=1)
     deepseek_max_tokens: int = Field(default=4096, ge=256)
     deepseek_temperature: Decimal = Field(default=Decimal("0.2"), ge=0, le=2)
+    # Each mode has exactly one local credential slot.
+    longbridge_paper_account_id: str = "LBPT10087357"
+    longbridge_live_account_id: str = ""
     longbridge_app_key: str = ""
     longbridge_app_secret: str = ""
     longbridge_access_token: str = ""

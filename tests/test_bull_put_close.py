@@ -96,6 +96,7 @@ def _build_orchestrator(*, orders: Mock, spreads: Mock, market_data: Mock):
         orders=orders,
         spreads=spreads,
         market_data=market_data,
+        settle_close=lambda row: spreads.update_spread(row, expected_version=row.version),
     )
     audit = Mock()
     return support, BullPutCloseOrchestrator(

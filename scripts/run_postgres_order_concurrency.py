@@ -58,6 +58,10 @@ from stocks_tool.domain.models import (  # noqa: E402
     AccountSnapshot,
     BrokerOrderSnapshot,
     CreateOrderRequest,
+    OptionContractRef,
+    PositionSnapshot,
+    SchedulerJobRun,
+    TradingActionContext,
     CreateStrategyAdvisorRunRequest,
     RecordStrategyAdvisorResponseRequest,
     StrategyAdvisorProposalDraft,
@@ -173,7 +177,9 @@ def _order_request(*, limit_price: Decimal = Decimal("321.00")) -> CreateOrderRe
 
 def _service(session: Session, database_url: str, broker: CountingBroker) -> OrderService:
     account_snapshots = SQLAlchemyAccountSnapshotRepository(session)
+    orders = SQLAlchemyOrderRepository(session, attach_intent_ledger=False)
     authorization = OrderAuthorizationService(
+        orders=orders,
         account_snapshots=account_snapshots,
         market_data=broker,
         max_snapshot_age_seconds=120,
@@ -183,7 +189,7 @@ def _service(session: Session, database_url: str, broker: CountingBroker) -> Ord
         settings=Settings(database_url=database_url),
         broker_accounts=SQLAlchemyBrokerAccountRepository(session),
         trade_plans=SQLAlchemyTradePlanRepository(session),
-        orders=SQLAlchemyOrderRepository(session, attach_intent_ledger=False),
+        orders=orders,
         executions=SQLAlchemyExecutionRepository(session),
         longbridge_adapter=broker,
         audit_events=SQLAlchemyStrategyAuditEventRepository(session),
@@ -192,11 +198,11 @@ def _service(session: Session, database_url: str, broker: CountingBroker) -> Ord
     )
 
 
-def _run_migrations(database_url: str) -> None:
+def _run_migrations(database_url: str, revision: str = "head") -> None:
     env = dict(os.environ)
     env["DATABASE_URL"] = database_url
     completed = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        [sys.executable, "-m", "alembic", "upgrade", revision],
         cwd=ROOT,
         env=env,
         check=False,
@@ -210,6 +216,31 @@ def _run_migrations(database_url: str) -> None:
             "Temporary PostgreSQL migration failed: "
             + (completed.stderr[-600:] or completed.stdout[-600:])
         )
+
+
+def _verify_mixed_link_upgrade(database_url: str) -> dict:
+    """Exercise a partially provisioned legacy database before seeding the race."""
+    _run_migrations(database_url, "20261004_0025")
+    engine = create_engine(database_url)
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "ALTER TABLE bull_put_spreads ADD CONSTRAINT fk_bull_put_spreads_long_entry_order_id_orders "
+                "FOREIGN KEY (long_entry_order_id) REFERENCES orders(id) ON DELETE SET NULL"
+            )
+        _run_migrations(database_url)
+        with engine.connect() as connection:
+            links = connection.exec_driver_sql(
+                "SELECT conname, obj_description(oid, 'pg_constraint') FROM pg_constraint "
+                "WHERE conrelid='bull_put_spreads'::regclass AND confrelid='orders'::regclass "
+                "AND convalidated AND confdeltype='n'"
+            ).all()
+        retained = sum(comment is None for _, comment in links)
+        if len(links) != 4 or retained != 1:
+            raise RuntimeError("Upgrade failed to preserve the original FK and add exactly three missing links.")
+        return {"status": "passed", "retained": retained, "validated": len(links)}
+    finally:
+        engine.dispose()
 
 
 def _run_concurrent_requests(database_url: str, broker: CountingBroker) -> list[str]:
@@ -274,6 +305,72 @@ def _verify(database_url: str, broker: CountingBroker, outcomes: list[str]) -> d
         engine.dispose()
 
 
+def _verify_buyback_race(database_url: str, broker: CountingBroker) -> dict:
+    """Exercise different child keys racing for a single source call."""
+    engine = create_engine(database_url)
+    try:
+        source_id, roll_id = str(uuid4()), str(uuid4())
+        before = broker.submit_calls
+        barrier = threading.Barrier(2)
+        expiry = datetime.now(timezone.utc).date() + timedelta(days=21)
+        symbol = f"QQQ{expiry:%y%m%d}C500000.US"
+        with Session(engine) as session:
+            for key in (source_id, roll_id):
+                session.add(StrategyProposalRecord(
+                    id=key, strategy_id="covered_call_v1", external_account_id=ACCOUNT_ID,
+                    execution_mode="paper", symbol="QQQ.US", title="Buyback race", rationale="Fixture",
+                    status="executed" if key == source_id else "approved",
+                    proposed_action="sell_covered_call" if key == source_id else "roll_covered_call",
+                    candidate_payload={} if key == source_id else {"source_proposal_id": source_id},
+                ))
+            session.commit()
+            SQLAlchemyAccountSnapshotRepository(session).create_account_snapshot(
+                AccountSnapshot(
+                    broker=BrokerName.LONGBRIDGE, account_id=ACCOUNT_ID, mode=ExecutionMode.PAPER,
+                    cash_balance=0, net_liquidation=10000, buying_power=0,
+                    positions=[PositionSnapshot(
+                        symbol=symbol, asset_type=AssetType.OPTION, quantity=-2,
+                        average_cost=1, market_value=-200, unrealized_pnl=0,
+                    )],
+                ),
+                provenance=AccountSnapshotProvenance.BROKER_SYNC,
+            )
+
+        def worker(key: str) -> str:
+            with Session(engine, expire_on_commit=False, autoflush=False) as session:
+                order_service = _service(session, database_url, broker)
+                request = CreateOrderRequest(
+                    external_account_id=ACCOUNT_ID, symbol=symbol, asset_type=AssetType.OPTION,
+                    side=OrderSide.BUY, quantity=1, order_type=OrderType.LIMIT, limit_price=1,
+                    option_contract=OptionContractRef(
+                        underlying_symbol="QQQ.US", expiration_date=expiry, strike=500, right="call",
+                    ),
+                )
+                context = TradingActionContext(
+                    strategy_id="covered_call_v1", entity_id=key,
+                    action="covered_call_close" if key == source_id else "covered_call_roll",
+                    leg="short_call_close" if key == source_id else "roll_buyback",
+                )
+                barrier.wait(timeout=10)
+                try:
+                    order_service.submit_order(request, idempotency_key=f"pg-buyback-{key}", action_context=context)
+                except ValueError as exc:
+                    if "already reserved" not in str(exc):
+                        raise
+                    return "reserved"
+                return "submitted"
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = sorted(executor.map(worker, (source_id, roll_id)))
+        calls = broker.submit_calls - before
+        return {
+            "status": "passed" if calls == 1 and outcomes == ["reserved", "submitted"] else "failed",
+            "outcomes": outcomes, "mock_submit_calls": calls,
+        }
+    finally:
+        engine.dispose()
+
+
 def _verify_scheduler_leases(database_url: str) -> dict:
     engine = create_engine(database_url, pool_pre_ping=True)
     acquired_counts = []
@@ -304,8 +401,36 @@ def _verify_scheduler_leases(database_url: str) -> dict:
                     SchedulerTaskStateRecord.job_key.like("postgres-concurrent-lease-%")
                 )
             )
+        with Session(engine, expire_on_commit=False) as session:
+            repo = SQLAlchemySchedulerJobRunRepository(session)
+            scope = dict(external_account_id=ACCOUNT_ID, job_key="pg-lease-takeover")
+            t0 = datetime.now(timezone.utc)
+            t1 = t0 + timedelta(seconds=100)
+            repo.try_acquire_lease(**scope, job_label="takeover", lease_owner="A", now=t0,
+                                   lease_expires_at=t0 + timedelta(seconds=30))
+            renewed = repo.renew_lease(**scope, lease_owner="A", now=t0 + timedelta(seconds=10),
+                                       lease_expires_at=t0 + timedelta(seconds=90))
+            repo.try_acquire_lease(**scope, job_label="takeover", lease_owner="B", now=t1,
+                                   lease_expires_at=t1 + timedelta(seconds=60))
+            late_renewal = repo.renew_lease(**scope, lease_owner="A", now=t1,
+                                            lease_expires_at=t1 + timedelta(seconds=90))
+            current = repo.create_run(SchedulerJobRun(
+                **scope, status="succeeded", started_at=t1, completed_at=t1 + timedelta(seconds=2),
+            ), lease_owner="B")
+            late = repo.create_run(SchedulerJobRun(
+                **scope, status="backoff", started_at=t0, completed_at=t1 + timedelta(seconds=3),
+                next_attempt_at=t1 + timedelta(seconds=30),
+            ), lease_owner="A")
+            repo.release_lease(**scope, lease_owner="A")
+            state = repo.get_state(**scope)
+            fenced = (
+                renewed and not late_renewal and state.lease_owner == "B"
+                and state.last_run_id == current.id and state.next_attempt_at is None
+                and late.raw_payload.get("lease_status") == "lost" and len(repo.list_runs(**scope)) == 2
+            )
         return {
-            "status": "passed" if acquired_counts == [1] * 5 and state_count == 5 else "failed",
+            "status": "passed" if acquired_counts == [1] * 5 and state_count == 5 and fenced else "failed",
+            "takeover_fenced": fenced,
             "acquired_per_round": acquired_counts,
             "state_rows": state_count,
         }
@@ -444,10 +569,12 @@ def main() -> int:
     database_url = _database_url(base_url, database_name)
     admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT", pool_pre_ping=True)
     payload: dict
+    created_here = False
     try:
         with admin_engine.connect() as connection:
             connection.exec_driver_sql(f'CREATE DATABASE "{database_name}"')
-        _run_migrations(database_url)
+            created_here = True
+        migration = _verify_mixed_link_upgrade(database_url)
         temp_engine = create_engine(database_url, pool_pre_ping=True)
         try:
             with Session(temp_engine) as session:
@@ -482,9 +609,11 @@ def main() -> int:
         broker = CountingBroker()
         outcomes = _run_concurrent_requests(database_url, broker)
         payload = _verify(database_url, broker, outcomes)
+        payload["mixed_link_upgrade"] = migration
         payload["scheduler_leases"] = _verify_scheduler_leases(database_url)
         payload["advisor_intake"] = _verify_advisor_intake(database_url)
-        if any(payload[key]["status"] != "passed" for key in ("scheduler_leases", "advisor_intake")):
+        payload["covered_call_buyback"] = _verify_buyback_race(database_url, broker)
+        if any(payload[key]["status"] != "passed" for key in ("scheduler_leases", "advisor_intake", "covered_call_buyback")):
             payload["status"] = "failed"
     except Exception as exc:
         payload = {
@@ -494,15 +623,16 @@ def main() -> int:
         }
     finally:
         try:
-            with admin_engine.connect() as connection:
-                connection.execute(
-                    text(
-                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                        "WHERE datname = :database_name AND pid <> pg_backend_pid()"
-                    ),
-                    {"database_name": database_name},
-                )
-                connection.exec_driver_sql(f'DROP DATABASE IF EXISTS "{database_name}"')
+            if created_here:
+                with admin_engine.connect() as connection:
+                    connection.execute(
+                        text(
+                            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                            "WHERE datname = :database_name AND pid <> pg_backend_pid()"
+                        ),
+                        {"database_name": database_name},
+                    )
+                    connection.exec_driver_sql(f'DROP DATABASE IF EXISTS "{database_name}"')
         finally:
             admin_engine.dispose()
 

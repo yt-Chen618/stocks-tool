@@ -171,7 +171,7 @@ class LeanLauncher:
             unsupported = {
                 warning.split(":", 1)[0]
                 for warning in staged.warnings
-                if warning.startswith(("minute_equity_unavailable", "option_files_unavailable", "option_quote_unavailable", "corporate_actions_not_staged", "security_master_not_staged", "future_information_rejected"))
+                if warning.startswith(("minute_equity_unavailable", "option_files_unavailable", "option_quote_unavailable", "option_quote_size_unavailable", "corporate_actions_not_staged", "security_master_not_staged", "future_information_rejected"))
             }
             if unsupported:
                 raise LeanExecutionError(
@@ -626,6 +626,25 @@ class LeanLauncher:
         if arguments and arguments[0] in {"stop", "rm"} and missing:
             return None
         raise LeanExecutionError(f"Docker control command failed for owned container {expected_name}")
+
+
+def require_completed_order_groups(payload: Mapping[str, Any], *, formal: bool) -> None:
+    """Reject incomplete engine output even if the host process exited cleanly."""
+    raw = _case_insensitive_mapping(payload, "raw_payload") or payload
+    stats = _case_insensitive_mapping(raw, "runtimeStatistics") or {}
+    pending = _case_insensitive_value(stats, "Pending Order Groups")
+    unhedged = _case_insensitive_value(stats, "Unhedged Order Groups")
+    blocked = _case_insensitive_value(stats, "Blocked Partial Symbols")
+    if not formal and pending is None and unhedged is None and blocked is None:
+        return
+    if (
+        str(pending).strip() != "0" or str(unhedged).strip() != "0"
+        or str(blocked or "none").strip().lower() != "none"
+    ):
+        raise LeanExecutionError(
+            "LEAN order groups are incomplete or unverified "
+            f"(pending={pending}, unhedged={unhedged}, blocked={blocked})."
+        )
 
 
 def normalize_lean_result(

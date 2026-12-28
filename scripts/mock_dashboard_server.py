@@ -38,6 +38,7 @@ from stocks_tool.api.routes import ui  # noqa: E402
 
 MOCK_SCENARIOS = {
     "normal",
+    "flat-session",
     "degraded-broker",
     "paused-mandate",
     "advisor-pending-record",
@@ -765,7 +766,16 @@ class MockDashboardState:
     def _apply_scenario(self) -> None:
         if self.scenario not in {"normal", "manual-action-required", "recover-eligible"}:
             self._clear_manual_action_seed()
-        if self.scenario == "degraded-broker":
+        if self.scenario == "flat-session":
+            # Independent positive control for the read-only session gate.
+            # The default scenario intentionally contains a canceled close.
+            self.spreads = []
+            self.closed_spreads = []
+            self.runtime.update(
+                auto_entry_enabled=False, holding_open_position=False,
+                active_spread_count=0, open_spread_count=0, next_monitor_after=None,
+            )
+        elif self.scenario == "degraded-broker":
             self.broker_profile["configured"] = False
             self.broker_profile["credential_status"] = "degraded"
             self.broker_profile["notes"] = ["Mock degraded broker profile for operator posture regression."]
@@ -2659,6 +2669,12 @@ def create_app(*, scenario: str = "normal") -> FastAPI:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mock operator status not found.")
         return state.operator_status_snapshot()
 
+    @app.get("/strategies/controls")
+    def strategy_controls(
+        external_account_id: str = Query(...), mode: str = Query(default="paper"),
+    ) -> dict[str, Any]:
+        return unattended_status(external_account_id, mode)["controls"]
+
     @app.get("/ops/recovery-status")
     def recovery_status(
         external_account_id: str = Query(...),
@@ -3165,6 +3181,19 @@ def create_app(*, scenario: str = "normal") -> FastAPI:
             "previews": [preview],
             "preferred_symbol": "QQQ.US",
             "next_action": "Review the locked QQQ.US candidate.",
+        }
+
+    @app.get("/strategies/bull-put/preview")
+    def preview(
+        external_account_id: str = Query(...), mode: str = Query(default="paper"),
+        symbol: str = Query(...),
+    ) -> dict[str, Any]:
+        result = bull_put_readiness(external_account_id, mode, symbol)
+        if result["previews"]:
+            return result["previews"][0]
+        return {
+            "symbol": symbol, "eligible": False, "reasons": [result["next_action"]],
+            "external_account_id": external_account_id, "mode": mode, "candidate": None,
         }
 
     @app.get("/strategies/bull-put/spreads/{spread_id}/recover-close/eligibility")

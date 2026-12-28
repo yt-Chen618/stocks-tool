@@ -117,6 +117,15 @@
       render();
     });
     ui().subscribe((event) => {
+      if (event.type === "account-state" && event.payload?.reason === "empty") {
+        ++loadToken;
+        activeAccountId = "";
+        runs = [];
+        selected = null;
+        setStatus("");
+        render();
+        return;
+      }
       if (event.type === "account-state" && ui().getWorkspace() === "strategy") void load();
     });
     render();

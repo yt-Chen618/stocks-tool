@@ -64,6 +64,10 @@ from stocks_tool.application.services.bull_put.monitor import (
 from stocks_tool.application.services.bull_put.pre_open import BullPutPreOpenResearch
 from stocks_tool.application.services.strategy_idempotency import strategy_order_identity
 from stocks_tool.core.config import Settings
+from stocks_tool.application.services.strategy_lifecycle import (
+    BULL_PUT_CLOSE_ORDER_WARNING, bull_put_lifecycle_summary,
+)
+from stocks_tool.domain.bull_put_settlement import BullPutSettlement
 from stocks_tool.domain.enums import (
     BrokerName,
     ExecutionMode,
@@ -89,6 +93,7 @@ from stocks_tool.domain.models import (
     BullPutStrategyScanRunResult,
     CreateStrategyAuditEventRequest,
     CreateJournalEntryRequest,
+    JournalEntry,
     ExecuteBullPutSpreadRequest,
     HistoricalPriceBar,
     OptionMarketSnapshot,
@@ -178,6 +183,7 @@ class BullPutStrategyService:
             orders=order_service,
             spreads=spreads,
             market_data=longbridge_adapter,
+            settle_close=self._settle_close,
         )
         self.entry = BullPutEntryOrchestrator(
             strategy_settings=settings.bull_put_strategy,
@@ -1502,7 +1508,7 @@ class BullPutStrategyService:
             updates["exit_reason"] = spread.exit_reason or "short_entry_canceled"
         if transition.status in {SpreadStatus.ROLLED_BACK, SpreadStatus.CLOSED}:
             if spread.closed_at is None:
-                updates["closed_at"] = datetime.now(timezone.utc)
+                updates["closed_at"] = self.execution.close_time(long_exit_order)
 
         if transition.manual_action_required:
             raw_payload = dict(spread.raw_payload or {})
@@ -1708,7 +1714,7 @@ class BullPutStrategyService:
                 parent_action_intent_id=parent_action_intent_id,
                 on_broker_phase_started=mark_broker_phase_started,
             )
-            if broker_phase_started and result.spread.manual_action_required:
+            if broker_phase_started and result.spread.manual_action_required and result.spread.status != SpreadStatus.CLOSED:
                 if parent_action_intent_id is not None:
                     self._mark_parent_action_unknown(
                         parent_action_intent_id,
@@ -1751,13 +1757,6 @@ class BullPutStrategyService:
                 should_close=self._latest_monitor_should_close(spread),
                 exit_reason=spread.exit_reason,
             )
-        runtime_state = self._prepare_runtime_state(
-            external_account_id=spread.external_account_id,
-            mode=spread.mode,
-            as_of=evaluated_at,
-        )
-        previous_status = spread.status
-
         if spread.status == SpreadStatus.EXIT_PENDING_LONG:
             on_broker_phase_started()
             spread = self.close.close_long_leg(
@@ -1771,11 +1770,6 @@ class BullPutStrategyService:
                 evaluated_at=evaluated_at,
                 should_close=True,
                 exit_reason=spread.exit_reason,
-            )
-            self._record_monitor_close_if_terminal(
-                previous_status=previous_status,
-                result=result,
-                runtime_state=runtime_state,
             )
             return result
 
@@ -1861,11 +1855,6 @@ class BullPutStrategyService:
             estimated_exit_debit=estimated_exit_debit,
             estimated_pnl=estimated_pnl,
             days_to_expiration=days_to_expiration,
-        )
-        self._record_monitor_close_if_terminal(
-            previous_status=previous_status,
-            result=result,
-            runtime_state=runtime_state,
         )
         return result
 
@@ -2282,47 +2271,60 @@ class BullPutStrategyService:
         )
         return spread
 
-    def _record_monitor_close_if_terminal(
-        self,
-        *,
-        previous_status: SpreadStatus,
-        result: BullPutSpreadMonitorResult,
-        runtime_state: BullPutStrategyRuntimeState,
-    ) -> None:
-        spread = result.spread
-        if spread.status != SpreadStatus.CLOSED or previous_status == SpreadStatus.CLOSED:
-            return
-        realized_pnl = result.estimated_pnl
+    def _settle_close(self, spread: BullPutSpread) -> BullPutSpread:
+        """Finalize every confirmed close through one versioned database command."""
+        closed_at = spread.closed_at or datetime.now(timezone.utc)
+        if closed_at.tzinfo is None:
+            closed_at = closed_at.replace(tzinfo=timezone.utc)
+        realized_pnl = self._realized_pnl_from_orders(spread)
+        raw = dict(spread.raw_payload or {})
+        close = dict(raw.get("close") or {})
+        close.update(
+            evaluated_at=closed_at.isoformat(), exit_reason=spread.exit_reason,
+            realized_pnl=str(realized_pnl) if realized_pnl is not None else None,
+            settlement_status="settled" if realized_pnl is not None else "awaiting_fills",
+        )
+        raw["close"] = close
+        lifecycle = dict(raw.get("lifecycle") or {})
+        if lifecycle.get("warning") in {BULL_PUT_CLOSE_ORDER_WARNING, "bull_put_close_fill_evidence_missing"}:
+            for key in ("warning", "detail", "manual_action_required"):
+                lifecycle.pop(key, None)
+        lifecycle.update(close_order_id=spread.short_exit_order_id, close_order_state="filled")
+        raw["lifecycle"] = lifecycle
         if realized_pnl is None:
-            realized_pnl = self._realized_pnl_from_orders(spread)
-        spread = self._persist_closed_spread_metrics(
-            spread=spread,
-            realized_pnl=realized_pnl,
-            evaluated_at=result.evaluated_at,
+            lifecycle.update(
+                warning="bull_put_close_fill_evidence_missing", manual_action_required=True,
+                detail="Closed legs need matching fill quantities and prices. Refresh before new entry.",
+            )
+            pending = spread.model_copy(update={"raw_payload": raw, **bull_put_lifecycle_summary(raw)})
+            return self.spreads.update_spread(pending, expected_version=spread.version)
+
+        session_date = self._session_date(closed_at)
+        raw["journal"] = {**(raw.get("journal") or {}), "close_logged_at": closed_at.isoformat()}
+        settled = spread.model_copy(update={
+            "closed_at": closed_at, "raw_payload": raw, **bull_put_lifecycle_summary(raw),
+        })
+        journal = JournalEntry(
+            id=str(uuid5(NAMESPACE_URL, f"stocks-tool:bull-put-close:{spread.id}")),
+            external_account_id=spread.external_account_id, mode=spread.mode,
+            symbol=spread.underlying_symbol, entry_type=JournalEntryType.REVIEW,
+            title=f"Bull put spread closed for {spread.underlying_symbol}",
+            notes=(
+                f"Spread {spread.id} closed on {session_date} via {spread.exit_reason or 'manual_close'}. "
+                f"Realized PnL before fees {self._format_decimal(realized_pnl)}."
+            ),
+            tags=["strategy", "bull-put", "close", spread.exit_reason or "manual-close", spread.mode.value],
+            created_at=closed_at, updated_at=closed_at,
         )
-        result.spread = spread
-        runtime_state = self._update_runtime_state(
-            runtime_state,
-            daily_realized_pnl=runtime_state.daily_realized_pnl + (realized_pnl or Decimal("0")),
-            last_action=f"Closed bull put spread for {spread.underlying_symbol} via {spread.exit_reason or 'manual_close'}.",
-            last_action_at=result.evaluated_at,
-            last_error=None,
-        )
-        self._log_spread_close(spread=spread, realized_pnl=realized_pnl, evaluated_at=result.evaluated_at)
-        self._update_runtime_state(
-            runtime_state,
-            last_scan_result=runtime_state.last_scan_result,
-            last_skip_reason=None,
-        )
+        result = self.spreads.settle_close(BullPutSettlement(settled, session_date, realized_pnl, journal))
         if self.settings.bull_put_strategy.auto_review_enabled:
             try:
                 self.run_review(
-                    external_account_id=spread.external_account_id,
-                    mode=spread.mode,
-                    as_of=result.evaluated_at,
+                    external_account_id=spread.external_account_id, mode=spread.mode, as_of=closed_at,
                 )
             except Exception:
                 logger.exception("Bull put review generation failed after spread close %s", spread.id)
+        return result
 
     def _log_spread_entry_open(
         self,
@@ -2482,32 +2484,6 @@ class BullPutStrategyService:
         for spread, _ in reviewed_metrics:
             counts[spread.underlying_symbol] = counts.get(spread.underlying_symbol, 0) + 1
         return max(counts.items(), key=lambda item: item[1])[0]
-
-    def _log_spread_close(
-        self,
-        *,
-        spread: BullPutSpread,
-        realized_pnl: Decimal | None,
-        evaluated_at: datetime,
-    ) -> None:
-        if self._spread_journal_flag(spread, "close_logged_at"):
-            return
-        self._safe_create_journal_entry(
-                CreateJournalEntryRequest(
-                    external_account_id=spread.external_account_id,
-                    mode=spread.mode,
-                symbol=spread.underlying_symbol,
-                entry_type=JournalEntryType.REVIEW,
-                title=f"Bull put spread closed for {spread.underlying_symbol}",
-                notes=(
-                    f"Spread {spread.id} closed on {evaluated_at.date()} via {spread.exit_reason or 'manual_close'}. "
-                    f"Estimated realized PnL {self._format_decimal(realized_pnl)}."
-                ),
-                tags=["strategy", "bull-put", "close", spread.exit_reason or "manual-close", "paper"],
-            ),
-            context=f"bull put close {spread.id}",
-        )
-        self._mark_spread_journal_flag(spread, "close_logged_at")
 
     def _log_scan_skip(self, *, preview: BullPutSpreadScanResult, automatic: bool) -> None:
         reason = preview.reasons[0] if preview.reasons else "No bull put spread candidate was eligible."
@@ -2753,7 +2729,7 @@ class BullPutStrategyService:
             SpreadStatus.ENTRY_FAILED,
             SpreadStatus.ROLLED_BACK,
             SpreadStatus.CLOSED,
-        } or spread.manual_action_required:
+        } or (spread.manual_action_required and spread.status != SpreadStatus.CLOSED):
             self._mark_parent_action_unknown(
                 parent_action_intent_id,
                 RuntimeError(
@@ -2819,55 +2795,42 @@ class BullPutStrategyService:
         return key in journal_meta
 
     def _realized_pnl_from_orders(self, spread: BullPutSpread) -> Decimal | None:
-        if spread.entry_net_credit is None:
+        def price(order_id: str | None, symbol: str, side: OrderSide) -> Decimal | None:
+            order = self._get_local_order_if_present(order_id)
+            if (
+                order is None or order.id != order_id or order.status != OrderStatus.FILLED
+                or order.external_account_id != spread.external_account_id or order.mode != spread.mode
+                or order.symbol != symbol or order.side != side or order.quantity != spread.contracts
+                or order.executed_quantity != spread.contracts
+            ):
+                return None
+            return self.execution.effective_fill_price(order)
+
+        credit = spread.entry_net_credit
+        if spread.long_entry_order_id or spread.short_entry_order_id:
+            short_entry = price(spread.short_entry_order_id, spread.short_symbol, OrderSide.SELL)
+            long_entry = price(spread.long_entry_order_id, spread.long_symbol, OrderSide.BUY)
+            if short_entry is None or long_entry is None:
+                return None
+            credit = short_entry - long_entry
+        short_exit = price(spread.short_exit_order_id, spread.short_symbol, OrderSide.BUY)
+        long_exit = price(spread.long_exit_order_id, spread.long_symbol, OrderSide.SELL)
+        if credit is None or short_exit is None or long_exit is None:
             return None
-        short_exit_order = self._refresh_if_present(spread.short_exit_order_id)
-        long_exit_order = self._refresh_if_present(spread.long_exit_order_id)
-        short_exit_price = self.execution.effective_fill_price(short_exit_order)
-        long_exit_price = self.execution.effective_fill_price(long_exit_order)
-        if short_exit_price is None or long_exit_price is None:
-            return None
-        exit_debit = short_exit_price - long_exit_price
-        return (spread.entry_net_credit - exit_debit) * Decimal(spread.contracts) * Decimal("100")
+        return (credit - short_exit + long_exit) * spread.contracts * Decimal("100")
 
     def _resolved_realized_pnl(self, spread: BullPutSpread) -> Decimal | None:
-        raw_payload = spread.raw_payload or {}
-        close_meta = raw_payload.get("close") or {}
-        if close_meta.get("realized_pnl") is not None:
+        close_meta = (spread.raw_payload or {}).get("close") or {}
+        if close_meta.get("settlement_status") == "settled":
             return Decimal(str(close_meta["realized_pnl"]))
-        if spread.entry_net_credit is None:
-            return None
-        short_exit_order = self._get_local_order_if_present(spread.short_exit_order_id)
-        long_exit_order = self._get_local_order_if_present(spread.long_exit_order_id)
-        short_exit_price = self.execution.effective_fill_price(short_exit_order)
-        long_exit_price = self.execution.effective_fill_price(long_exit_order)
-        if short_exit_price is None or long_exit_price is None:
-            return None
-        exit_debit = short_exit_price - long_exit_price
-        return (spread.entry_net_credit - exit_debit) * Decimal(spread.contracts) * Decimal("100")
-
-    def _persist_closed_spread_metrics(
-        self,
-        *,
-        spread: BullPutSpread,
-        realized_pnl: Decimal | None,
-        evaluated_at: datetime,
-    ) -> BullPutSpread:
-        raw_payload = dict(spread.raw_payload or {})
-        close_meta = dict(raw_payload.get("close") or {})
-        close_meta.update(
-            {
-                "evaluated_at": evaluated_at.isoformat(),
-                "exit_reason": spread.exit_reason,
-                "realized_pnl": str(realized_pnl) if realized_pnl is not None else None,
-            }
-        )
-        raw_payload["close"] = close_meta
-        return self._update_spread(
-            spread,
-            raw_payload=raw_payload,
-            updated_at=datetime.now(timezone.utc),
-        )
+        # Recompute legacy estimates when linked fills still exist. Never
+        # rewrite historical records or assume an estimate is a fill.
+        pnl = self._realized_pnl_from_orders(spread)
+        if pnl is not None:
+            return pnl
+        if not spread.short_exit_order_id and not spread.long_exit_order_id and close_meta.get("realized_pnl") is not None:
+            return Decimal(str(close_meta["realized_pnl"]))
+        return None
 
     def _normalize_paused_symbols(self, symbols: list[str]) -> list[str]:
         normalized: list[str] = []
@@ -3414,7 +3377,7 @@ class BullPutStrategyService:
             )
         except LookupError:
             account = None
-        if account is not None and account.net_liquidation > 0:
+        if account is not None and account.currency.strip().upper() == "USD" and account.net_liquidation > 0:
             account_risk_pct = max_loss / account.net_liquidation
         return {
             "max_profit": max_profit,

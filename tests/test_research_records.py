@@ -539,3 +539,33 @@ def test_research_repository_pages_are_bounded_and_symbol_filtered_in_sqlite() -
             limit=1,
         )
         assert [case.primary_symbol for case in qqq_page.items] == ["QQQ.US"]
+
+
+def test_default_timeline_reuses_first_page_window_and_rejects_foreign_scope():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from stocks_tool.api.routes.research_records import router, get_research_record_service
+
+    end = datetime.now(timezone.utc)
+    events = [
+        MarketEvent(
+            id=f"event-{index}", symbol="QQQ.US", event_type=MarketEventType.OTHER,
+            title=f"Event {index}", scheduled_at=end-timedelta(hours=4-index),
+            source="fixture", severity=MarketEventSeverity.MEDIUM,
+        ) for index in range(3)
+    ]
+    service = ResearchRecordsService(repository=FakeResearchRepository(), market_events=FakeEvents(events))
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_research_record_service] = lambda: service
+    client = TestClient(app)
+    page = client.get("/research/timeline", params={"limit": 2}).json()
+    assert page["has_more"]
+    params = {"limit": 2, "cursor": page["next_cursor"]}
+    next_page = client.get("/research/timeline", params=params)
+    assert next_page.status_code == 200, next_page.text
+    assert next_page.json()["end"] == page["end"]
+    assert [item["event_id"] for item in next_page.json()["items"]] == ["event-2"]
+    for change in ({"external_account_id": "wrong"}, {"range": "7d"}, {"mode": "live"},
+                   {"symbols": "MSFT.US"}, {"end": (end + timedelta(days=1)).isoformat()}):
+        assert client.get("/research/timeline", params={**params, **change}).status_code == 422

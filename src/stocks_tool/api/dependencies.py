@@ -248,10 +248,12 @@ def get_longbridge_adapter() -> BrokerGateway:
 
 
 def get_order_authorization_service(
+    orders: OrderRepository = Depends(get_order_repository),
     account_snapshots: AccountSnapshotRepository = Depends(get_account_snapshot_repository),
     market_data: BrokerMarketDataGateway = Depends(get_longbridge_adapter),
 ) -> OrderAuthorizationService:
     return OrderAuthorizationService(
+        orders=orders,
         account_snapshots=account_snapshots,
         market_data=market_data,
     )

@@ -76,7 +76,7 @@ def stage_registered_dataset(
             raise LeanStagingError("existing LEAN staging marker is unreadable") from exc
         if marker.get("source_manifest_hash") != manifest_hash:
             raise LeanStagingError("existing LEAN staging belongs to a different dataset manifest")
-        if marker.get("schema_version") != "lean-staging-v2":
+        if marker.get("schema_version") != "lean-staging-v3":
             raise LeanStagingError("existing LEAN staging uses an obsolete schema; regenerate the run-owned staging directory")
         return LeanStagingResult(
             root=staging_root,
@@ -135,7 +135,8 @@ def stage_registered_dataset(
         warnings.append("underlying_bars_unavailable")
 
     security_master = rows_by_category.get("security_master", [])
-    option_rows = rows_by_category.get("option_quotes", [])
+    quote_rows = rows_by_category.get("option_quotes", [])
+    option_rows = list(quote_rows)
     option_rows += rows_by_category.get("option_trades", [])
     option_rows += rows_by_category.get("open_interest", [])
     option_rows, rejected_options = _causal_rows(option_rows, "options")
@@ -149,7 +150,7 @@ def stage_registered_dataset(
         files_created.extend(option_files)
         if not any("_quote_american.zip" in path for path in option_files):
             warnings.append("option_quote_unavailable")
-        elif not any(_has_explicit_quote_size(row) for row in option_rows):
+        elif not quote_rows or not all(_has_explicit_quote_size(row) for row in quote_rows):
             warnings.append("option_quote_size_unavailable")
     else:
         warnings.append("option_files_unavailable")
@@ -174,7 +175,7 @@ def stage_registered_dataset(
         warnings.append("security_master_unavailable")
 
     marker = {
-        "schema_version": "lean-staging-v2",
+        "schema_version": "lean-staging-v3",
         "source_manifest_hash": manifest_hash,
         "files_created": sorted(set(files_created)),
         "symbols": symbols,
@@ -498,7 +499,7 @@ def _write_option_files(
     metadata_rows: dict[tuple[str, tuple[str, str, str]], list[Mapping[str, str]]] = defaultdict(list)
     archives: dict[tuple[str, date, str], dict[str, str]] = defaultdict(dict)
     for row in rows:
-        underlying = _native_symbol(row.get("underlying") or row.get("underlying_symbol") or "")
+        underlying = _native_symbol(row.get("underlying") or row.get("underlying_symbol") or row.get("root") or "")
         day = _session_date(row)
         expiry = _parse_date(row.get("expiration") or row.get("expiry") or "")
         strike = _decimal(row.get("strike") or row.get("strike_price") or "")

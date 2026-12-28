@@ -166,6 +166,14 @@ class _CoveredCallLifecyclePolicy:
         self.validate_roll_sell = validate_roll_sell
         self.refresh_order = refresh_order
 
+    def _check_expiry(self, proposal: StrategyProposal) -> None:
+        expiry = proposal.expires_at
+        if expiry is not None:
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+            if expiry <= self.authorization_clock():
+                raise ValueError(f"Strategy proposal '{proposal.id}' has expired.")
+
     def authorize_open(
         self,
         *,
@@ -173,6 +181,7 @@ class _CoveredCallLifecyclePolicy:
         request: ExecuteCoveredCallProposalRequest,
         parent_action_intent_id: str | None,
     ) -> OpenAuthorization:
+        self._check_expiry(proposal)
         if proposal.status != StrategyProposalStatus.APPROVED:
             raise ValueError(f"Strategy proposal '{proposal.id}' must be approved before execution.")
         if proposal.candidate_payload is None:
@@ -205,6 +214,7 @@ class _CoveredCallLifecyclePolicy:
         # the opening authorization; this is a local evidence read and does
         # not trigger a second broker account sync.
         self.ensure_current_snapshot(proposal.external_account_id, proposal.mode, self.authorization_clock())
+        self._check_expiry(proposal)
         limit_price = request.limit_price or candidate.call_bid
         if limit_price <= Decimal("0"):
             raise ValueError(f"Strategy proposal '{proposal.id}' has no positive limit price.")
@@ -233,6 +243,7 @@ class _CoveredCallLifecyclePolicy:
         proposal: StrategyProposal,
         request: ExecuteCoveredCallRollProposalRequest,
     ) -> RollAuthorization:
+        self._check_expiry(proposal)
         if proposal.status != StrategyProposalStatus.APPROVED:
             raise ValueError(f"Strategy proposal '{proposal.id}' must be approved before roll execution.")
         if proposal.candidate_payload is None:
@@ -253,6 +264,7 @@ class _CoveredCallLifecyclePolicy:
         buyback_limit = request.buyback_limit_price or self.current_mark(roll_from, proposal.mode)
         if buyback_limit is None or buyback_limit <= Decimal("0"):
             raise ValueError(f"Strategy proposal '{proposal.id}' has no positive roll buyback limit price.")
+        self._check_expiry(proposal)
         sell_limit = request.sell_limit_price or roll_to.call_bid
         return RollAuthorization(
             roll_from=roll_from,
@@ -272,6 +284,7 @@ class _CoveredCallLifecyclePolicy:
         proposed_sell_limit: Decimal,
     ) -> ContinueSellAuthorization:
         del buyback_order
+        self._check_expiry(proposal)
         try:
             self.ensure_current_snapshot(
                 proposal.external_account_id,
@@ -296,6 +309,7 @@ class _CoveredCallLifecyclePolicy:
                 proposal.mode,
                 self.authorization_clock(),
             )
+            self._check_expiry(proposal)
             sell_limit = request.sell_limit_price or proposed_sell_limit
             if sell_limit <= Decimal("0"):
                 raise ValueError(f"Strategy proposal '{proposal.id}' has no positive roll sell limit price.")
@@ -344,6 +358,7 @@ class _CoveredCallLifecyclePolicy:
             sell_order = self.refresh_order(request.sell_order_id)
             self.validate_roll_sell(sell_order, proposal, roll_to)
             return ContinueSellAuthorization(sell_order=sell_order, roll_to=roll_to, sell_limit=None)
+        self._check_expiry(proposal)
         self.ensure_current_snapshot(
             proposal.external_account_id,
             proposal.mode,
@@ -367,6 +382,7 @@ class _CoveredCallLifecyclePolicy:
             proposal.mode,
             self.authorization_clock(),
         )
+        self._check_expiry(proposal)
         sell_limit = request.sell_limit_price or roll_to.call_bid
         if sell_limit <= Decimal("0"):
             raise ValueError(f"Strategy proposal '{proposal.id}' has no positive roll sell limit price.")
@@ -970,6 +986,16 @@ class CoveredCallStrategyService:
         if proposal.candidate_payload is None:
             raise ValueError(f"Strategy proposal '{proposal_id}' does not include a covered call candidate payload.")
 
+        active_rolls = self.experiments.list_proposals(
+            external_account_id=proposal.external_account_id, mode=proposal.mode,
+            strategy_id=self.strategy_id, symbol=proposal.symbol,
+            proposed_actions={"roll_covered_call"},
+            statuses={StrategyProposalStatus.PENDING, StrategyProposalStatus.APPROVED},
+            limit=None,
+        )
+        if any((row.candidate_payload or {}).get("source_proposal_id") == proposal.id for row in active_rolls):
+            raise ValueError("This covered call already has an active roll proposal.")
+
         current_candidate = self._current_short_call_candidate(proposal, proposal_id=proposal_id)
         current_monitor = self.monitor_proposal(
             proposal_id,
@@ -1102,6 +1128,32 @@ class CoveredCallStrategyService:
             signal=signal,
         )
 
+    def _require_roll_source(self, proposal: StrategyProposal) -> None:
+        payload = proposal.candidate_payload or {}
+        source_id = payload.get("source_proposal_id")
+        source = self.experiments.get_proposal(source_id) if isinstance(source_id, str) else None
+        if (
+            source is None
+            or source.id == proposal.id
+            or source.status != StrategyProposalStatus.EXECUTED
+            or source.external_account_id != proposal.external_account_id
+            or source.mode != proposal.mode
+            or source.strategy_id != self.strategy_id
+            or source.symbol != proposal.symbol
+        ):
+            raise ValueError("Covered Call roll requires an executed source in the same account and mode.")
+        current = self._current_short_call_candidate(source, proposal_id=source.id)
+        roll_from, roll_to = self._parse_roll_payload(payload, proposal_id=proposal.id)
+        if (
+            current.call_symbol != roll_from.call_symbol
+            or current.underlying_symbol != roll_from.underlying_symbol
+            or current.underlying_symbol != roll_to.underlying_symbol
+            or current.expiration_date != roll_from.expiration_date
+            or current.call_strike != roll_from.call_strike
+            or current.contracts != roll_from.contracts
+        ):
+            raise ValueError("Covered Call buyback contract or quantity does not match the source position.")
+
     def execute_approved_roll_proposal(
         self,
         proposal_id: str,
@@ -1128,6 +1180,13 @@ class CoveredCallStrategyService:
             if replay.sell_order is not None:
                 replay.sell_order = replay.sell_order.model_copy(update={"idempotent_replayed": True})
             return replay
+        with self._known_prebroker_phase(parent_action_intent_id):
+            self._require_roll_source(proposal)
+            self._assert_no_unresolved_entry_intents(
+                external_account_id=proposal.external_account_id,
+                mode=proposal.mode,
+                exclude_action_intent_id=parent_action_intent_id,
+            )
         result = self.lifecycle.execute_roll(
             proposal=proposal,
             request=request,

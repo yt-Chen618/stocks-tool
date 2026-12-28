@@ -11,6 +11,7 @@ from stocks_tool.domain.enums import (
     AssetType,
     ExecutionMode,
     OrderSide,
+    OrderStatus,
     OrderType,
 )
 from stocks_tool.domain.models import (
@@ -22,7 +23,7 @@ from stocks_tool.domain.models import (
 )
 from stocks_tool.domain.option_symbols import parse_us_option_symbol
 from stocks_tool.ports.broker_gateway import BrokerMarketDataGateway
-from stocks_tool.ports.repository import AccountSnapshotRepository
+from stocks_tool.ports.repository import AccountSnapshotRepository, OrderRepository
 
 
 DEFAULT_ACCOUNT_SNAPSHOT_MAX_AGE_SECONDS = 120
@@ -33,6 +34,16 @@ DEFAULT_MANUAL_ENTRY_MAX_QUOTE_AGE_SECONDS = 15
 OPTION_CONTRACT_MULTIPLIER = Decimal("100")
 ZERO_DTE_EXECUTION_DISABLED_CODE = "zero_dte_execution_disabled_pending_lifecycle"
 ZERO_DTE_EXPIRED_CODE = "zero_dte_contract_expired"
+
+
+@dataclass
+class _Reservations:
+    quantity: Decimal = Decimal(0)
+    new_quantity: Decimal = Decimal(0)
+    replaced_quantity: Decimal = Decimal(0)
+    risk_notional: Decimal = Decimal(0)
+    extra_cash: Decimal = Decimal(0)
+    unbounded: bool = False
 
 
 class OrderAuthorizationError(ValueError):
@@ -102,6 +113,7 @@ class OrderAuthorizationService:
         self,
         *,
         account_snapshots: AccountSnapshotRepository,
+        orders: OrderRepository,
         market_data: BrokerMarketDataGateway | None = None,
         max_snapshot_age_seconds: int = DEFAULT_ACCOUNT_SNAPSHOT_MAX_AGE_SECONDS,
         max_account_risk_pct: Decimal = DEFAULT_MANUAL_ENTRY_MAX_ACCOUNT_RISK_PCT,
@@ -115,6 +127,7 @@ class OrderAuthorizationService:
         if max_quote_age_seconds < 1:
             raise ValueError("max_quote_age_seconds must be positive.")
         self.account_snapshots = account_snapshots
+        self.orders = orders
         self.market_data = market_data
         self.max_snapshot_age_seconds = max_snapshot_age_seconds
         self.max_account_risk_pct = max_account_risk_pct
@@ -144,27 +157,7 @@ class OrderAuthorizationService:
                 "account_snapshot_account_mismatch",
                 "The broker account snapshot does not belong to the selected account.",
             )
-        captured_at = self._as_utc(snapshot.captured_at)
-        # The local authorization clock is authoritative.  A strategy
-        # `as_of` value is research context and must not make old evidence look
-        # current by moving the live authorization clock into the past.
-        reference = self._as_utc(self.clock())
-        age = (reference - captured_at).total_seconds()
-        if age < 0:
-            raise OrderAuthorizationError(
-                "account_snapshot_future",
-                "The broker account snapshot timestamp is ahead of the local authorization clock.",
-            )
-        if age > self.max_snapshot_age_seconds:
-            raise OrderAuthorizationError(
-                "account_snapshot_stale",
-                (
-                    "The broker account snapshot is stale; refresh the selected paper account "
-                    "before submitting this order."
-                ),
-            )
-        age_seconds = int(age)
-
+        age_seconds = self._snapshot_age(snapshot, self._as_utc(self.clock()))
         snapshot_mode = self._snapshot_mode(snapshot)
         if snapshot_mode is None:
             raise OrderAuthorizationError(
@@ -186,12 +179,32 @@ class OrderAuthorizationService:
 
         return AccountSnapshotEvidence(snapshot=snapshot, age_seconds=age_seconds, mode=mode)
 
+    def _snapshot_age(self, snapshot: AccountSnapshot, reference: datetime) -> int:
+        captured_at = self._as_utc(snapshot.captured_at)
+        # The local authorization clock is authoritative.  A strategy
+        # `as_of` value is research context and must not make old evidence look
+        # current by moving the live authorization clock into the past.
+        age = (reference - captured_at).total_seconds()
+        if age < 0:
+            raise OrderAuthorizationError(
+                "account_snapshot_future",
+                "The broker account snapshot timestamp is ahead of the local authorization clock.",
+            )
+        if age > self.max_snapshot_age_seconds:
+            raise OrderAuthorizationError(
+                "account_snapshot_stale",
+                (
+                    "The broker account snapshot is stale; refresh the selected paper account "
+                    "before submitting this order."
+                ),
+            )
+        return int(age)
+
     def authorize_manual_entry(
         self,
         *,
         request: CreateOrderRequest,
-        reserved_quantity: Decimal = Decimal("0"),
-        reserved_notional: Decimal = Decimal("0"),
+        replacing_order: Order | None = None,
         evaluated_at: datetime | None = None,
     ) -> AccountSnapshotEvidence:
         evidence = self.require_current_account_snapshot(
@@ -220,11 +233,9 @@ class OrderAuthorizationService:
                     "Manual option entry contract metadata does not match the option symbol.",
                 )
 
-        reducing = self._is_position_reducing(
-            snapshot,
-            request,
-            reserved_quantity=reserved_quantity,
-        )
+        reservations = self._reservations(snapshot, request, replacing_order)
+        reducing = self._is_position_reducing(snapshot, request, reservations)
+        self._validate_order_prices(request)
         if reducing:
             return evidence
 
@@ -237,6 +248,11 @@ class OrderAuthorizationService:
                     "Manual option entry requires account options approval.",
                 )
 
+        if snapshot.currency.strip().upper() != "USD" or not request.symbol.strip().upper().endswith(".US"):
+            raise OrderAuthorizationError(
+                "account_snapshot_currency_mismatch",
+                "U.S. openings require current USD account values and a .US symbol.",
+            )
         if snapshot.net_liquidation <= Decimal("0"):
             raise OrderAuthorizationError(
                 "manual_entry_net_liquidation_unavailable",
@@ -248,47 +264,78 @@ class OrderAuthorizationService:
                 "Manual entry requires positive account buying power.",
             )
 
-        price = self._bounded_order_price(request)
+        # Only LO and LIT have a price ceiling. A MIT trigger is not a ceiling.
+        price = request.limit_price
         if price is None:
             raise OrderAuthorizationError(
                 "manual_entry_unbounded_risk",
-                "Manual market or missing-price entry is not bounded by the current authorization policy.",
+                "New exposure requires a positive executable limit price.",
             )
 
-        self._require_current_entry_quote(request)
+        if reservations.unbounded:
+            raise OrderAuthorizationError(
+                "manual_entry_reservation_unbounded",
+                "An existing purchase has no verifiable price ceiling or fill price.",
+            )
+        authorized_at = self._require_current_entry_quote(request)
+        age = self._snapshot_age(snapshot, authorized_at)
+        self._reject_expired_or_zero_dte_entry(request, authorized_at)
 
         multiplier = OPTION_CONTRACT_MULTIPLIER if request.asset_type == AssetType.OPTION else Decimal("1")
         estimated_notional = price * Decimal(request.quantity) * multiplier
-        available_buying_power = snapshot.buying_power - reserved_notional
+        available_buying_power = snapshot.buying_power - reservations.extra_cash
         if estimated_notional > available_buying_power:
             raise OrderAuthorizationError(
                 "manual_entry_buying_power_exceeded",
                 "Manual entry exceeds the current account buying power.",
             )
-        risk_budget = (snapshot.net_liquidation * self.max_account_risk_pct) - reserved_notional
+        risk_budget = (snapshot.net_liquidation * self.max_account_risk_pct) - reservations.risk_notional
         if estimated_notional > risk_budget:
             raise OrderAuthorizationError(
                 "manual_entry_account_risk_exceeded",
                 "Manual entry exceeds the configured account-risk budget.",
             )
-        return evidence
+        return AccountSnapshotEvidence(snapshot=snapshot, age_seconds=age, mode=request.mode)
+
+    def require_short_call_buyback(self, request: CreateOrderRequest) -> None:
+        """A BUY without a matching short can create a new long option position."""
+        evidence = self.require_current_account_snapshot(
+            external_account_id=request.external_account_id, mode=request.mode,
+        )
+        parsed = parse_us_option_symbol(request.symbol)
+        if (
+            request.side != OrderSide.BUY or request.asset_type != AssetType.OPTION
+            or parsed is None or parsed.right != "C"
+            or not self._option_contract_matches(request, parsed)
+            or not self._is_position_reducing(
+                evidence.snapshot, request, self._reservations(evidence.snapshot, request, None),
+            )
+        ):
+            raise OrderAuthorizationError(
+                "covered_call_short_unavailable",
+                "Buyback requires the matching unreserved short call in a current account snapshot.",
+            )
 
     def authorize_exposure_increasing_replace(
         self,
         *,
         order: Order,
         request: ReplaceOrderRequest,
-        reserved_quantity: Decimal = Decimal("0"),
-        reserved_notional: Decimal = Decimal("0"),
         evaluated_at: datetime | None = None,
     ) -> AccountSnapshotEvidence:
+        remaining = request.quantity - order.executed_quantity
+        if remaining <= 0:
+            raise OrderAuthorizationError(
+                "manual_replace_no_remaining_quantity",
+                "Replacement quantity must exceed the already executed quantity.",
+            )
         replacement = CreateOrderRequest(
             external_account_id=order.external_account_id,
             broker=order.broker,
             symbol=order.symbol,
             asset_type=order.asset_type or AssetType.STOCK,
             side=order.side,
-            quantity=request.quantity,
+            quantity=remaining,
             order_type=order.order_type,
             time_in_force=order.time_in_force,
             mode=order.mode,
@@ -298,17 +345,88 @@ class OrderAuthorizationService:
         )
         return self.authorize_manual_entry(
             request=replacement,
-            reserved_quantity=reserved_quantity,
-            reserved_notional=reserved_notional,
+            replacing_order=order,
             evaluated_at=evaluated_at,
         )
 
+    def _reservations(
+        self, snapshot: AccountSnapshot, request: CreateOrderRequest, replacing: Order | None,
+    ) -> _Reservations:
+        reserved = _Reservations()
+        since = self._as_utc(snapshot.captured_at)
+        balance = (snapshot.raw_payload or {}).get("balance") or {}
+        # Broker-sync buy_power already reflects freezes in place before the
+        # read. Without a balance echo, conservatively count every working buy.
+        net_of_freezes = isinstance(balance, dict) and balance.get("buy_power") is not None
+        try:
+            for order, changed_at in self.orders.iter_reservation_orders(
+                external_account_id=request.external_account_id, mode=request.mode, since=since,
+            ):
+                if order.side != request.side:
+                    continue
+                recent = self._as_utc(changed_at) >= since
+                filled = order.quantity if order.status == OrderStatus.FILLED else order.executed_quantity
+                working = order.status in {OrderStatus.CREATED, OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED}
+                remaining = max(0, order.quantity - filled) if working else 0
+                replacing_this = replacing is not None and order.id == replacing.id
+                if order.side == OrderSide.BUY:
+                    self._reserve_purchase(
+                        reserved, order, remaining=remaining, recent_fills=filled if recent else 0,
+                        reflected=net_of_freezes and not recent, replacing=replacing_this,
+                    )
+                if replacing_this:
+                    if not recent:
+                        reserved.replaced_quantity = Decimal(remaining)
+                    remaining = 0
+                # For a partially filled order an older snapshot might include
+                # some fills already. Reserve the full uncertain delta until sync.
+                quantity = Decimal(remaining + (filled if recent else 0))
+                if order.symbol.strip().upper() == request.symbol.strip().upper():
+                    reserved.quantity += quantity
+                    if recent:
+                        reserved.new_quantity += quantity
+        except Exception as exc:
+            raise OrderAuthorizationError(
+                "manual_entry_reservation_unavailable",
+                "Working-order and fill evidence could not be verified.",
+            ) from exc
+        return reserved
+
+    @staticmethod
+    def _reserve_purchase(
+        reserved: _Reservations, order: Order, *, remaining: int, recent_fills: int,
+        reflected: bool, replacing: bool,
+    ) -> None:
+        multiplier = (
+            OPTION_CONTRACT_MULTIPLIER
+            if order.asset_type == AssetType.OPTION or parse_us_option_symbol(order.symbol)
+            else Decimal(1)
+        )
+        limit = order.limit_price if order.order_type != OrderType.MARKET else None
+        if recent_fills:
+            price = order.executed_price or limit
+            if price is None or price <= 0:
+                reserved.unbounded = True
+            else:
+                filled_value = price * recent_fills * multiplier
+                reserved.risk_notional += filled_value
+                reserved.extra_cash += filled_value
+        if not remaining:
+            return
+        if limit is None or limit <= 0:
+            reserved.unbounded = True
+            return
+        open_value = remaining * limit * multiplier
+        if replacing:
+            if reflected:
+                reserved.extra_cash -= open_value
+            return
+        reserved.risk_notional += open_value
+        if not reflected:
+            reserved.extra_cash += open_value
+
     def _is_position_reducing(
-        self,
-        snapshot: AccountSnapshot,
-        request: CreateOrderRequest,
-        *,
-        reserved_quantity: Decimal = Decimal("0"),
+        self, snapshot: AccountSnapshot, request: CreateOrderRequest, reserved: _Reservations,
     ) -> bool:
         symbol = request.symbol.strip().upper()
         position = next(
@@ -324,22 +442,30 @@ class OrderAuthorizationService:
             return False
 
         quantity = Decimal(request.quantity)
-        available_long = max(Decimal("0"), position.quantity - reserved_quantity)
-        available_short = max(Decimal("0"), abs(position.quantity) - reserved_quantity)
-        if request.side == OrderSide.SELL and position.quantity > 0 and quantity <= available_long:
-            return True
-        if request.side == OrderSide.BUY and position.quantity < 0 and quantity <= available_short:
-            return True
-        if request.side == OrderSide.SELL and position.quantity > 0 and reserved_quantity > 0:
-            raise OrderAuthorizationError(
-                "manual_entry_position_reserved",
-                "Manual sell quantity exceeds the unreserved position after working orders are accounted for.",
-            )
-        if request.side == OrderSide.BUY and position.quantity < 0 and reserved_quantity > 0:
-            raise OrderAuthorizationError(
-                "manual_entry_position_reserved",
-                "Manual buy quantity exceeds the unreserved short position after working orders are accounted for.",
-            )
+        closing = (
+            (request.side == OrderSide.SELL and position.quantity > 0)
+            or (request.side == OrderSide.BUY and position.quantity < 0)
+        )
+        if closing:
+            available = abs(position.quantity) - reserved.quantity
+            broker_available = ((position.raw_payload or {}).get("position") or {}).get("available_quantity")
+            if broker_available is not None:
+                try:
+                    capacity = Decimal(str(broker_available))
+                    if not capacity.is_finite() or capacity * position.quantity < 0:
+                        raise ValueError("Invalid available quantity.")
+                except (ArithmeticError, ValueError) as exc:
+                    raise OrderAuthorizationError(
+                        "manual_entry_reservation_unavailable", "Invalid broker available quantity."
+                    ) from exc
+                available = min(available, abs(capacity) - reserved.new_quantity + reserved.replaced_quantity)
+            if quantity <= available:
+                return True
+            if reserved.quantity > 0 or broker_available is not None:
+                raise OrderAuthorizationError(
+                    "manual_entry_position_reserved",
+                    "Requested closing quantity exceeds the unreserved broker position.",
+                )
         if request.side == OrderSide.SELL:
             raise OrderAuthorizationError(
                 "manual_entry_short_exposure_unbounded",
@@ -348,11 +474,19 @@ class OrderAuthorizationService:
         return False
 
     @staticmethod
-    def _bounded_order_price(request: CreateOrderRequest) -> Decimal | None:
-        price = request.limit_price if request.limit_price is not None else request.stop_price
-        if price is None or price <= Decimal("0"):
-            return None
-        return price
+    def _validate_order_prices(request: CreateOrderRequest) -> None:
+        limit, stop = request.limit_price, request.stop_price
+        if (
+            (limit is not None and limit <= 0)
+            or (stop is not None and stop <= 0)
+            or (request.order_type == OrderType.MARKET and limit is not None)
+            or (request.order_type == OrderType.LIMIT and limit is None)
+            or ((request.order_type == OrderType.STOP) != (stop is not None))
+        ):
+            raise OrderAuthorizationError(
+                "manual_entry_invalid_price_fields",
+                "Use a positive limit for limit orders, a trigger for stops, and no prices for market orders.",
+            )
 
     def _require_current_entry_quote(self, request: CreateOrderRequest) -> datetime:
         if self.market_data is None:
@@ -373,9 +507,16 @@ class OrderAuthorizationService:
                 )
                 if quote is None:
                     raise LookupError("No current option quote was returned.")
+                if quote.contract_multiplier != OPTION_CONTRACT_MULTIPLIER:
+                    raise OrderAuthorizationError(
+                        "manual_entry_option_multiplier_unsupported",
+                        "Only a verified standard contract multiplier can authorize option entry.",
+                    )
                 timestamp = quote.timestamp
             else:
                 quote = self.market_data.get_quote(symbol=request.symbol, mode=request.mode)
+                if quote.symbol.strip().upper() != request.symbol.strip().upper():
+                    raise LookupError("Quote does not match the requested security.")
                 if quote.data_quality != "live" or quote.warning_code is not None:
                     raise LookupError("Broker quote evidence is cached or degraded.")
                 timestamp = quote.timestamp
@@ -400,12 +541,14 @@ class OrderAuthorizationService:
                 "manual_entry_quote_stale",
                 "Broker quote evidence is stale for manual entry.",
             )
-        return quote_time
+        return reference
 
-    def _reject_expired_or_zero_dte_entry(self, request: CreateOrderRequest) -> None:
+    def _reject_expired_or_zero_dte_entry(
+        self, request: CreateOrderRequest, reference: datetime | None = None,
+    ) -> None:
         if request.option_contract is None:
             return
-        today = self._as_utc(self.clock()).astimezone(self.new_york).date()
+        today = self._as_utc(reference or self.clock()).astimezone(self.new_york).date()
         expiration = request.option_contract.expiration_date
         if expiration < today:
             raise OrderAuthorizationError(

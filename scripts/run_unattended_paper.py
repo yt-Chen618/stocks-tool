@@ -820,6 +820,12 @@ def run_action(args: argparse.Namespace) -> dict[str, Any]:
             snapshot = collect_snapshot(client, account_id=args.account_id, mode=args.mode)
             validate_strategy_loop_snapshot(snapshot)
 
+    payload = build_payload(snapshot)
+    if args.action == "status":
+        payload.update(
+            account_id=args.account_id, broker_order_submit_allowed=False,
+            local_repair_executed=False, destructive_actions_executed=False,
+        )
     report = build_report(
         script="run_unattended_paper.py",
         workflow=f"unattended-paper-{args.action}",
@@ -827,7 +833,7 @@ def run_action(args: argparse.Namespace) -> dict[str, Any]:
         mode=args.mode,
         target=base_url,
         summary=summarize_snapshot(args.action, snapshot),
-        payload=build_payload(snapshot),
+        payload=payload,
     )
     attach_notification_result(report, args=args)
     return report

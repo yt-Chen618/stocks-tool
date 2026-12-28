@@ -138,10 +138,7 @@ def _scheduler_readiness(request: Request) -> dict[str, Any]:
                 "heartbeat_at": None,
             }
 
-    heartbeat_value = getattr(request.app.state, "scheduler_heartbeat_at", None)
-    if heartbeat_value is None and scheduler is not None:
-        heartbeat_value = getattr(scheduler, "heartbeat_at", None)
-    heartbeat_at = _as_utc_datetime(heartbeat_value)
+    heartbeat_at = _as_utc_datetime(getattr(scheduler, "heartbeat_at", None))
     if scheduler is None or heartbeat_at is None:
         return {
             "status": "not_running",

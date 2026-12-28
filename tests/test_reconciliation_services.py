@@ -1,6 +1,6 @@
 import asyncio
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
@@ -50,7 +50,9 @@ class FakeSchedulerJobRunRepository:
     def __init__(self) -> None:
         self.runs: list[SchedulerJobRun] = []
 
-    def create_run(self, run: SchedulerJobRun, *, update_task_state: bool = True) -> SchedulerJobRun:
+    def create_run(
+        self, run: SchedulerJobRun, *, update_task_state: bool = True, lease_owner: str | None = None,
+    ) -> SchedulerJobRun:
         self.runs.append(run)
         return run
 
@@ -373,7 +375,7 @@ def test_reconciliation_coordinator_records_backoff_and_skip_scheduler_job_runs(
     backoff_run = scheduler_runs.runs[0]
     skipped_run = scheduler_runs.runs[1]
     assert backoff_run.backoff_seconds == 30
-    assert backoff_run.next_attempt_at == datetime(2026, 6, 15, 14, 30, 30, tzinfo=timezone.utc)
+    assert backoff_run.next_attempt_at == backoff_run.completed_at + timedelta(seconds=30)
     assert skipped_run.next_attempt_at == backoff_run.next_attempt_at
 
 
@@ -1902,3 +1904,24 @@ def test_reconciliation_coordinator_backs_off_remaining_spread_monitors_after_tr
     coordinator.run_once()
 
     assert strategy_service.monitor_spread.call_count == 1
+
+
+def test_backoff_starts_after_a_slow_failure_for_account_and_monitor():
+    coordinator = ReconciliationCoordinator(settings=Settings(), session_factory=MagicMock(), longbridge_adapter=Mock())
+    runs = FakeSchedulerJobRunRepository()
+    coordinator._scheduler_job_runs = runs
+    began = datetime.now(timezone.utc) - timedelta(minutes=5)
+    failed = Mock(side_effect=LongbridgeIntegrationError("timed out"))
+    assert not coordinator._run_account_task(
+        external_account_id="LBPT10087357", task_key="orders-sync",
+        task_label="order sync", now=began, callback=failed,
+    )
+    spreads = Mock()
+    spreads.list_spreads.side_effect = LongbridgeIntegrationError("timed out")
+    assert not coordinator._monitor_due_spreads(
+        external_account_id="LBPT10087357", spreads=spreads, strategy_service=Mock(), now=began,
+    )
+    assert len(runs.runs) == 2
+    for run in runs.runs:
+        assert run.status == SchedulerJobRunStatus.BACKOFF
+        assert run.next_attempt_at == run.completed_at + timedelta(seconds=run.backoff_seconds)

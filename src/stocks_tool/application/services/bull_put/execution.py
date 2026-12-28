@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -44,16 +45,23 @@ class BullPutExecutionSupport:
         orders: OrderService,
         spreads: BullPutSpreadRepository,
         market_data: BrokerMarketDataGateway,
+        settle_close: Callable[[BullPutSpread], BullPutSpread],
     ) -> None:
         self.strategy_settings = strategy_settings
         self.orders = orders
         self.spreads = spreads
         self.market_data = market_data
+        self.settle_close = settle_close
 
     def update_spread(self, spread: BullPutSpread, **updates: object) -> BullPutSpread:
         if "raw_payload" in updates:
             updates.update(bull_put_lifecycle_summary(updates["raw_payload"]))
         next_spread = spread.model_copy(update=updates)
+        previous_close = (spread.raw_payload or {}).get("close") or {}
+        if next_spread.status == SpreadStatus.CLOSED and (
+            spread.status != SpreadStatus.CLOSED or previous_close.get("settlement_status") == "awaiting_fills"
+        ):
+            return self.settle_close(next_spread)
         return self.spreads.update_spread(next_spread, expected_version=spread.version)
 
     def build_leg_order_request(
@@ -202,18 +210,32 @@ class BullPutExecutionSupport:
         )
 
     @staticmethod
+    def close_time(order: Order | None) -> datetime:
+        # A delayed refresh must use the trading day of the final execution.
+        if order is not None:
+            value = ((order.raw_payload or {}).get("remote_order") or {}).get("updated_at")
+            if value:
+                try:
+                    reported = datetime.fromisoformat(str(value))
+                    if reported.tzinfo is not None:
+                        return reported.astimezone(timezone.utc)
+                except ValueError:
+                    pass
+        return datetime.now(timezone.utc)
+
+    @staticmethod
     def effective_fill_price(order: Order | None) -> Decimal | None:
         if order is None:
             return None
         if order.status not in {OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED}:
             return None
-        raw_payload = order.raw_payload or {}
-        remote_order = raw_payload.get("remote_order") or {}
-        if remote_order.get("executed_price") is not None:
-            return Decimal(str(remote_order["executed_price"]))
-        if order.limit_price is not None:
-            return order.limit_price
-        return None
+        # The submitted limit is not execution evidence, even on a filled order.
+        price = order.executed_price
+        if price is None:
+            remote_order = (order.raw_payload or {}).get("remote_order") or {}
+            if remote_order.get("executed_price") is not None:
+                price = Decimal(str(remote_order["executed_price"]))
+        return price if price is not None and price.is_finite() and price > 0 else None
 
     @staticmethod
     def is_filled(order: Order | None) -> bool:

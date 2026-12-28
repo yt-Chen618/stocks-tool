@@ -1,6 +1,6 @@
 # Runtime Operations
 
-Last updated: 2026-10-02
+Last updated: 2026-12-28
 
 ## Local Startup
 
@@ -21,9 +21,17 @@ Open:
 
 The canonical local paper account id is `LBPT10087357`.
 
-Dashboard mutation keys remain in session storage and are scoped to account and action. Known unknown outcomes also retain their intent identity across reloads. The loader clears those locks only after an exact ID/account/mode detail read confirms `persisted`, `rejected`, or `resolved_no_order`; missing rows, truncated lists and failed reads do not authorize clearing. A legacy unscoped key is migrated only when its stored account/signature proves ownership. Ambiguous legacy keys remain preserved and block a new key for that action until reviewed. A normal pending key alone is not a synthetic unknown intent.
+The paper credential is bound to `LONGBRIDGE_PAPER_ACCOUNT_ID` (default `LBPT10087357`). The live credential has no default binding. An explicit, distinct `LONGBRIDGE_LIVE_ACCOUNT_ID` is required even for a live account sync. These settings never enable live execution. Ensure the credential actually belongs to the configured account. The installed SDK does not return an account number with every balance response. When a provider account number is present it must agree with the binding.
+
+Use a fresh USD account sync before adding exposure. Account observation time starts before the first SDK read. Manual opening requires a matching live quote within 15 seconds and a trusted account snapshot within 120 seconds at final authorization. A market or trigger-only order needs verified closing capacity. Closing availability considers working orders, fills observed since the snapshot and broker-reported available quantity. Option exposure and valuation use contract units. Standard unadjusted U.S. contracts default to 100 shares for display when no multiplier is reported. An unknown adjusted multiplier blocks valuation. Existing snapshot amounts are preserved.
+
+The dashboard writes an account-scoped dispatch record before sending a confirmed broker mutation. An interrupted response, HTTP timeout, ambiguous server failure or key conflict keeps the account blocked across reload. Refresh to reconcile using the exact intent ID or `GET /ops/trade-action-status` with the original key. Only `persisted`, `rejected` or `resolved_no_order` in the correct scope can release the lock. If no matching action is found, preserve the browser session and inspect order history and audit evidence. Do not generate a replacement key. The read endpoint never retries the order.
+
+See [Longbridge position fields](https://open.longbridge.com/docs/trade/asset/stock), [trade operations](https://open.longbridge.com/docs/qa/trade) and [option quote metadata](https://open.longbridge.com/docs/quote/pull/option-quote) for the provider contracts.
 
 ## P0 Migration and Release Procedure
+
+For the current release read the [December upgrade and rollback steps](database.md#december-2026-upgrade) before changing the operator database.
 
 Keep `ALLOW_LIVE_TRADING=false` throughout the release. Before migration, stop the API/scheduler, activate the Bull Put entry kill switch, back up PostgreSQL, and run the duplicate external-order preflight:
 
@@ -69,6 +77,8 @@ For rollback, stop the app and scheduler first. Preserve migration `20260711_001
 | Regression scripts | smoke and unattended workflows | write JSON reports to `artifacts/` when preserving evidence |
 
 ## Scheduler Posture
+
+The scheduler publishes the active loop heartbeat separately from overall read-only readiness. Backoff starts at failure completion. Leases use a distinct owner per attempt. Long tasks renew through an independent database session. Expired or superseded attempts remain in observation history with `lease_status=lost` and cannot replace the latest task state or authorize dependent work.
 
 The scheduler is currently in-process. It handles:
 

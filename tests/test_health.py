@@ -141,3 +141,31 @@ def test_clear_infrastructure_never_greenlights_global_trade_readiness(monkeypat
     assert body["trade_readiness"]["status"] == "requires_account_authorization"
     assert "account_authorization_not_evaluated" in body["trade_readiness"]["reason_codes"]
     assert body["execution_controls"]["bull_put_entry_kill_switch_active"] is True
+
+
+def test_real_scheduler_ticks_are_visible_and_stop_clears_readiness(monkeypatch):
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    from stocks_tool.application.services.reconciliation import ReconciliationScheduler
+
+    settings = health.get_settings().model_copy(update={"reconciliation_scheduler_enabled": True})
+    monkeypatch.setattr(health, "get_settings", lambda: settings)
+    tick = threading.Event()
+
+    async def exercise():
+        scheduler = ReconciliationScheduler(
+            coordinator=SimpleNamespace(run_once=tick.set), poll_interval_seconds=60,
+        )
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(reconciliation_scheduler=scheduler)))
+        task = asyncio.create_task(scheduler.run())
+        try:
+            assert await asyncio.to_thread(tick.wait, 2)
+            readiness = health._scheduler_readiness(request)
+            assert readiness["healthy"] and readiness["heartbeat_at"]
+        finally:
+            await scheduler.stop()
+            await asyncio.wait_for(task, 2)
+        assert not health._scheduler_readiness(request)["healthy"]
+
+    asyncio.run(exercise())

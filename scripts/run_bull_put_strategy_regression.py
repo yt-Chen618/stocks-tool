@@ -106,6 +106,13 @@ class InMemoryRuntimeRepository:
 @dataclass
 class InMemorySpreadRepository:
     items: dict[str, BullPutSpread]
+    runtime_states: InMemoryRuntimeRepository
+    journal_service: InMemoryJournalService
+
+    def settle_close(self, command) -> BullPutSpread:
+        self.runtime_states.upsert_runtime_state(command.apply_runtime(self.runtime_states.state))
+        self.journal_service.create_entry(command.journal)
+        return self.update_spread(command.spread)
 
     def create_spread(self, spread: BullPutSpread) -> BullPutSpread:
         self.items[spread.id] = spread
@@ -669,7 +676,10 @@ class FakeOrderService:
                 option_contract=request.option_contract,
                 raw_payload={
                     "submission_request": request_payload,
-                    "remote_order": {"executed_price": str(limit_price) if limit_price is not None else None},
+                    "remote_order": {
+                        "executed_price": str(limit_price) if limit_price is not None else None,
+                        "updated_at": "2026-05-23T15:05:00+00:00" if self.exit_phase else now.isoformat(),
+                    },
                 },
                 submitted_at=now,
                 created_at=now,
@@ -773,8 +783,8 @@ def main() -> None:
         adapter = FakeAdapter()
         order_service = FakeOrderService()
         journal_service = InMemoryJournalService()
-        spreads = InMemorySpreadRepository(items={})
         runtime_states = InMemoryRuntimeRepository()
+        spreads = InMemorySpreadRepository(items={}, runtime_states=runtime_states, journal_service=journal_service)
         pre_open_runs = InMemoryPreOpenRunRepository(items={})
         service = BullPutStrategyService(
             settings=settings,
@@ -848,6 +858,9 @@ def main() -> None:
             },
             "journal_titles": [entry.title for entry in journal_service.entries],
         }
+        failed_checks = [name for name, passed in payload["checks"].items() if not passed]
+        if failed_checks:
+            raise RuntimeError("Failed Bull Put checks: " + ", ".join(failed_checks))
         report = build_report(
             script="run_bull_put_strategy_regression.py",
             workflow="bull-put-paper-regression",

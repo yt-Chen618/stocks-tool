@@ -105,6 +105,7 @@ _NUMERIC_FIELDS: dict[DatasetCategory, tuple[str, ...]] = {
 class LeanFileInspection:
     data_file: DataFile
     session_dates: frozenset[date]
+    sessions_by_symbol: dict[str, frozenset[date]]
     available_at: tuple[datetime, ...]
 
 
@@ -185,6 +186,7 @@ def inspect_lean_file(path: Path, category: DatasetCategory) -> LeanFileInspecti
         errors = [f"missing_column:{name}" for name in _REQUIRED[category] if columns.get(name) is None]
         symbols: set[str] = set()
         session_dates: set[date] = set()
+        sessions_by_symbol: dict[str, set[date]] = {}
         available: list[datetime] = []
         row_count = 0
         observed_dates: list[date] = []
@@ -194,9 +196,16 @@ def inspect_lean_file(path: Path, category: DatasetCategory) -> LeanFileInspecti
         for row_index, row in enumerate(reader, start=2):
             row_count += 1
             symbol = _clean(row.get(columns["symbol"]) if columns.get("symbol") else None)
-            if symbol:
-                symbols.add(symbol.upper())
             row_error_start = row_error_count
+            coverage_symbol = symbol
+            if category in {DatasetCategory.OPTION_QUOTES, DatasetCategory.OPTION_TRADES, DatasetCategory.OPEN_INTEREST}:
+                underlying = _clean(row.get(columns["underlying"]) if columns.get("underlying") else None)
+                if category != DatasetCategory.OPEN_INTEREST and not underlying:
+                    row_error_count = _row_error(row_errors, row_error_count, row_index, "missing_underlying")
+                coverage_symbol = underlying or symbol
+            coverage_symbol = coverage_symbol.upper().removesuffix(".US")
+            if coverage_symbol:
+                symbols.add(coverage_symbol)
             date_column = columns.get("date") or columns.get("effective_start")
             observed_raw = row.get(date_column) if date_column else None
             observed = _parse_date(observed_raw)
@@ -277,6 +286,8 @@ def inspect_lean_file(path: Path, category: DatasetCategory) -> LeanFileInspecti
                     row_error_count = _row_error(row_errors, row_error_count, row_index, "missing_corporate_action")
             if row_error_count > row_error_start:
                 invalid_rows += 1
+            elif observed and coverage_symbol:
+                sessions_by_symbol.setdefault(coverage_symbol, set()).add(observed)
         if row_count == 0:
             errors.append("empty_file")
         errors.extend(row_errors)
@@ -307,6 +318,7 @@ def inspect_lean_file(path: Path, category: DatasetCategory) -> LeanFileInspecti
     return LeanFileInspection(
         data_file=data_file,
         session_dates=frozenset(session_dates),
+        sessions_by_symbol={key: frozenset(days) for key, days in sessions_by_symbol.items()},
         available_at=tuple(available),
     )
 
@@ -380,7 +392,7 @@ def validate_session_coverage(
     """Return explicit per-symbol/session gaps instead of trusting endpoints."""
 
     inspections = list(inspections)
-    expected_symbols = {value.strip().upper() for value in symbols if value.strip()}
+    expected_symbols = {value.strip().upper().removesuffix(".US") for value in symbols if value.strip()}
     calendar_sessions = set().union(
         *(inspection.session_dates for inspection in inspections if inspection.data_file.category is DatasetCategory.CALENDARS)
     )
@@ -401,11 +413,11 @@ def validate_session_coverage(
         DatasetCategory.OPTION_TRADES,
         DatasetCategory.OPEN_INTEREST,
     }
-    for category in required_categories:
+    for category in sorted(required_categories):
         category_inspections = [item for item in inspections if item.data_file.category is category]
         for symbol in sorted(expected_symbols):
             observed = set().union(
-                *(item.session_dates for item in category_inspections if symbol in item.data_file.symbols)
+                *(item.sessions_by_symbol.get(symbol, ()) for item in category_inspections)
             )
             missing = sorted(expected_sessions - observed)
             if missing:

@@ -1,6 +1,6 @@
 # API Route Inventory
 
-Last updated: 2026-10-04
+Last updated: 2026-12-28
 
 This inventory groups public routes by bounded context. Paths are part of the compatibility surface for the dashboard and regression scripts.
 
@@ -52,7 +52,7 @@ read the immutable saved evidence and do not call a provider.
 - `POST /research/screens/{screen_id}/copy`
 - `GET|POST /research/cases`
 - `GET /research/cases/{case_id}`
-- `GET /research/timeline`
+- `GET /research/timeline` merges events and paper pre-open records by time, kind and ID. The first page freezes the default window. Repeat the same filters and pass `next_cursor` as `cursor`. A changed account, mode, time window or symbol scope returns 422.
 - `POST /plans/draft`
 - `POST /plans/validate`
 
@@ -74,7 +74,7 @@ Every broker-mutation route requires a 16-128 character ASCII `Idempotency-Key` 
 
 - `GET /orders`
 - `GET /orders/paged`
-- `POST /orders/submit`
+- `POST /orders/submit` validates the account binding, outstanding reservations, recent fills and effective price ceiling. A new U.S. position requires trusted USD balances. A market order or a stop without a limit must prove a reduction before broker dispatch.
 - `POST /orders/{order_id}/refresh`
 - `POST /orders/{order_id}/replace`
 - `POST /orders/{order_id}/cancel`
@@ -234,6 +234,7 @@ verified separately from this route contract.
 - `GET /ops/trading-intents`
 - `GET /ops/trading-intents/{intent_id}`
 - `POST /ops/trading-intents/{intent_id}/resolve-no-order`
+- `GET /ops/trade-action-status` requires `external_account_id`, `mode` and the original `Idempotency-Key` header. It returns only the matching parent ID, account, mode, key and state. The response is marked `no-store`. A 404 means no matching action is visible and cannot authorize a retry. Missing or malformed keys return 428 or 422.
 - `GET /ops/trade-actions`
 - `GET /ops/trade-actions/{action_intent_id}`
 

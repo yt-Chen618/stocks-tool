@@ -6,7 +6,14 @@ from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from stocks_tool.application.services.strategy_lifecycle import bull_put_lifecycle_summary
-from stocks_tool.db.models import BrokerAccountRecord, BullPutSpreadRecord
+from stocks_tool.db.models import (
+    BrokerAccountRecord, BullPutSpreadRecord, BullPutStrategyRuntimeRecord, JournalEntryRecord,
+)
+from stocks_tool.domain.bull_put_settlement import BullPutSettlement
+from stocks_tool.repositories.sqlalchemy_bull_put_strategy_runtime_repository import (
+    SQLAlchemyBullPutStrategyRuntimeRepository,
+)
+from stocks_tool.repositories.sqlalchemy_journal_repository import SQLAlchemyJournalRepository
 from stocks_tool.domain.enums import BrokerName, ExecutionMode, SpreadStatus
 from stocks_tool.domain.models import BullPutSpread
 from stocks_tool.domain.pagination import (
@@ -255,6 +262,60 @@ class SQLAlchemyBullPutSpreadRepository(BullPutSpreadRepository):
             .order_by(BullPutSpreadRecord.closed_at.desc(), BullPutSpreadRecord.id.desc())
         )
         return [self._to_domain(record) for record in self.session.execute(query).scalars().all()]
+
+    def settle_close(self, settlement: BullPutSettlement) -> BullPutSpread:
+        spread = settlement.spread
+        if spread.status != SpreadStatus.CLOSED or spread.closed_at is None:
+            raise ValueError("Only a confirmed close can be settled.")
+        try:
+            # Serialize all daily totals for this account, including first use
+            # when there is no runtime row to lock yet.
+            self.session.scalar(
+                select(BrokerAccountRecord.id).where(
+                    BrokerAccountRecord.external_account_id == spread.external_account_id,
+                    BrokerAccountRecord.broker == spread.broker.value,
+                ).with_for_update()
+            )
+            runtime = self.session.scalar(
+                select(BullPutStrategyRuntimeRecord).where(
+                    BullPutStrategyRuntimeRecord.external_account_id == spread.external_account_id,
+                    BullPutStrategyRuntimeRecord.execution_mode == spread.mode.value,
+                    BullPutStrategyRuntimeRecord.strategy_id == spread.strategy_id,
+                ).with_for_update().execution_options(populate_existing=True)
+            )
+            record = self.session.scalar(
+                select(BullPutSpreadRecord).where(
+                    BullPutSpreadRecord.id == spread.id,
+                    BullPutSpreadRecord.external_account_id == spread.external_account_id,
+                    BullPutSpreadRecord.execution_mode == spread.mode.value,
+                    BullPutSpreadRecord.version == spread.version,
+                ).with_for_update().execution_options(populate_existing=True)
+            )
+            if record is None:
+                raise ConcurrentSpreadUpdateError(f"Spread '{spread.id}' changed during settlement.")
+            if record.status == SpreadStatus.CLOSED.value and (
+                ((record.raw_payload or {}).get("close") or {}).get("settlement_status") != "awaiting_fills"
+            ):
+                self.session.rollback()
+                return self._to_domain(record)
+            runtime_repo = SQLAlchemyBullPutStrategyRuntimeRepository(self.session)
+            current = runtime_repo._to_domain(runtime) if runtime is not None else None
+            updated = settlement.apply_runtime(current)
+            if runtime is None:
+                runtime = BullPutStrategyRuntimeRecord(id=updated.id)
+                self.session.add(runtime)
+            with self.session.no_autoflush:
+                runtime_repo._apply_state(runtime, updated)
+                self._apply_spread(record, spread)
+                record.version += 1
+                journal = JournalEntryRecord(id=settlement.journal.id)
+                SQLAlchemyJournalRepository._apply_entry(journal, settlement.journal)
+                self.session.add(journal)
+            self.session.commit()
+            return self._to_domain(record)
+        except Exception:
+            self.session.rollback()
+            raise
 
     def update_spread(
         self,

@@ -100,6 +100,9 @@ def main() -> None:
                     payload={
                         "health": health,
                         "account_id": args.account_id,
+                        "broker_order_submit_allowed": False,
+                        "local_repair_executed": False,
+                        "destructive_actions_executed": False,
                         "event_count": len(events),
                         "event_sample": events[:5],
                         "raw_export_path": str(raw_path) if raw_path is not None else None,

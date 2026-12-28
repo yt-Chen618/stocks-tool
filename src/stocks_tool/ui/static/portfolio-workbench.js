@@ -220,6 +220,16 @@
       if (event.type === "workspace" && event.workspace === "portfolio") void load();
       if (event.type === "account-state") {
         renderHoldingsTable(event.state);
+        if (event.payload?.reason === "empty") {
+          ++loadToken;
+          accountId = "";
+          analytics = null;
+          risk = null;
+          renderSvg([]);
+          renderRisk();
+          renderExplanation();
+          return;
+        }
         if (ui().getWorkspace() === "portfolio") void load(event.state?.selectedAccountId);
       }
     });

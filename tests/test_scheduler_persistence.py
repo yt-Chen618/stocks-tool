@@ -140,3 +140,44 @@ def test_scheduler_lease_rolls_back_retry_read_failure() -> None:
         )
 
     assert session.rollback.call_count == 2
+
+
+def test_late_worker_can_append_history_but_cannot_replace_newer_state_or_lease():
+    from datetime import timedelta
+    from sqlalchemy import create_engine
+    from sqlalchemy.dialects.postgresql import JSONB
+    from sqlalchemy.ext.compiler import compiles
+    from sqlalchemy.orm import Session
+
+    from stocks_tool.db.base import Base
+    from stocks_tool.domain.models import SchedulerJobRun
+
+    @compiles(JSONB, "sqlite")
+    def compile_jsonb(_type, _compiler, **_kwargs):
+        return "JSON"
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine, expire_on_commit=False, autoflush=False) as session:
+        repo = SQLAlchemySchedulerJobRunRepository(session)
+        scope = dict(job_key="sync", external_account_id="LBPT10087357")
+        t0 = datetime(2026, 10, 2, 12, 0, tzinfo=timezone.utc)
+        t1 = t0 + timedelta(seconds=65)
+        repo.try_acquire_lease(**scope, job_label=None, lease_owner="A", now=t0,
+                               lease_expires_at=t0 + timedelta(seconds=60))
+        repo.try_acquire_lease(**scope, job_label=None, lease_owner="B", now=t1,
+                               lease_expires_at=t1 + timedelta(seconds=60))
+        good = SchedulerJobRun(**scope, status="succeeded", started_at=t1, completed_at=t1+timedelta(seconds=2))
+        late = SchedulerJobRun(**scope, status="backoff", started_at=t0, completed_at=t1+timedelta(seconds=3),
+                               next_attempt_at=t1+timedelta(minutes=1), consecutive_failures=1)
+        repo.create_run(good, lease_owner="B")
+        repo.create_run(late, lease_owner="A")
+        repo.release_lease(**scope, lease_owner="A")
+        assert len(repo.list_runs(**scope)) == 2
+        current = repo.get_state(**scope)
+        assert current.last_run_id == good.id and current.lease_owner == "B"
+        assert current.next_attempt_at is None and current.consecutive_failures == 0
+        repo.release_lease(**scope, lease_owner="B")
+        repo.upsert_from_run(late)
+        assert repo.get_state(**scope).last_run_id == good.id
+    engine.dispose()

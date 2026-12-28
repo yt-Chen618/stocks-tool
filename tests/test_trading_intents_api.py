@@ -191,3 +191,30 @@ def test_ops_no_order_resolution_requires_explicit_confirmation() -> None:
 
     assert response.status_code == 403
     assert "confirmation" in response.json()["detail"]
+
+
+def test_trade_action_status_is_scoped_exact_and_not_cacheable():
+    service = Mock()
+    action = build_action()
+    service.find_trade_action.return_value = action
+    app.dependency_overrides[get_order_service] = lambda: service
+    try:
+        client = TestClient(app)
+        params = {"external_account_id": action.external_account_id, "mode": "paper"}
+        headers = {"Idempotency-Key": action.idempotency_key}
+        assert client.get("/ops/trade-action-status", params=params).status_code == 428
+        response = client.get("/ops/trade-action-status", params=params, headers=headers)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == {
+            "id": action.id, "external_account_id": action.external_account_id, "mode": "paper",
+            "idempotency_key": action.idempotency_key, "state": "submitting",
+        }
+        service.find_trade_action.assert_called_once_with(
+            external_account_id=action.external_account_id, mode=ExecutionMode.PAPER,
+            idempotency_key=action.idempotency_key,
+        )
+        service.find_trade_action.return_value = None
+        assert client.get("/ops/trade-action-status", params=params, headers=headers).status_code == 404
+    finally:
+        app.dependency_overrides.clear()

@@ -1,6 +1,6 @@
 # Architecture
 
-Last updated: 2026-10-04
+Last updated: 2026-12-28
 
 ## Product Boundary
 
@@ -123,6 +123,8 @@ New audit events are forward-only rows in `strategy_audit_events` after migratio
 Migration `20260711_0016` adds `trade_action_intents` for public/scheduler action idempotency and 1:N child `order_intents` for individual broker mutations. Standalone order actions still receive a one-child parent so all writes share the same recovery model. A broker call is made only after its child intent is durable. Unknown outcomes remain blocked and are reconciled from broker order history using the deterministic `st:<16-hex>` remark marker; callers must not retry with a new key. The trading-ledger module owns the local order, execution-summary, audit, and intent transaction so a local audit failure cannot be reported as a safe-to-retry broker failure.
 
 Public broker-mutation routes require `Idempotency-Key`. Replaying the same payload returns the original status/body; reusing a key for another payload or retrying an unresolved outcome returns a structured `409`. Read-only child intent state is exposed under `/ops/trading-intents`; parent multi-leg action state is exposed under `/ops/trade-actions`.
+
+For manual submission and replacement the ledger checks unresolved actions and child intents in the same statement, excluding only the current pair. Quantities are reserved per symbol, while buying power is reserved across the account and mode. Reconciliation retains every observation of a broker order until identity agreement is established. Conflicts invalidate negative evidence. Only a task canceled before starting is a known timeout non-dispatch. Running mutation timeouts stay unknown.
 
 Migration `20261002_0017` persists the start/end of complete broker-history reads. Old zero-match counts without that evidence cannot authorize a no-order resolution. History is requested from the earliest unresolved intent rather than a fixed lookback, and a saturated broker response fails closed. Imported or refreshed U.S. option orders derive contract metadata from the shared option-symbol parser.
 

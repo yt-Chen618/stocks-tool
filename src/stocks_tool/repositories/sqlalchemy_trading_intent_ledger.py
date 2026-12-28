@@ -15,6 +15,7 @@ from stocks_tool.db.models import (
     OrderIntentRecord,
     OrderRecord,
     StrategyAuditEventRecord,
+    StrategyProposalRecord,
     TradeActionIntentRecord,
 )
 from stocks_tool.domain.enums import (
@@ -192,6 +193,14 @@ class SQLAlchemyTradingIntentLedger(TradingIntentLedger):
         record = self.session.get(TradeActionIntentRecord, action_intent_id)
         return self._to_action_domain(record) if record is not None else None
 
+    def find_action(
+        self, *, external_account_id: str, mode: ExecutionMode, idempotency_key: str,
+    ) -> TradeActionIntent | None:
+        record = self._find_action_by_key(
+            external_account_id=external_account_id, mode=mode, idempotency_key=idempotency_key,
+        )
+        return self._to_action_domain(record) if record is not None else None
+
     def list_actions(
         self,
         *,
@@ -237,6 +246,12 @@ class SQLAlchemyTradingIntentLedger(TradingIntentLedger):
         if existing is not None:
             self._assert_child_parent_matches(existing, parent_action_intent_id)
             return self._prepared(existing, created=False)
+
+        if operation == TradingOperation.SUBMIT and (
+            action_context.action == "covered_call_close"
+            or (action_context.action == "covered_call_roll" and action_context.leg == "roll_buyback")
+        ):
+            self._lock_buyback_source(action_context, external_account_id, mode, idempotency_key)
 
         broker_account_id = self._resolve_broker_account_id(external_account_id, broker)
         action: TradeActionIntentRecord | None = None
@@ -305,6 +320,67 @@ class SQLAlchemyTradingIntentLedger(TradingIntentLedger):
             return self._prepared(concurrent, created=False)
         self.session.refresh(intent)
         return self._prepared(intent, created=True)
+
+    def _lock_buyback_source(
+        self, context: TradingActionContext, account_id: str, mode: ExecutionMode, key: str,
+    ) -> None:
+        """Serialize the short-call claim with the child insert, not with the SDK call.
+
+        Different roll IDs and the ordinary close share one source position.
+        A zero-fill terminal cancellation releases it. A missing order attached
+        to a persisted submission is ambiguous and keeps the claim.
+        """
+        scope = (
+            StrategyProposalRecord.strategy_id == "covered_call_v1",
+            StrategyProposalRecord.external_account_id == account_id,
+            StrategyProposalRecord.execution_mode == mode.value,
+        )
+        source_id = context.entity_id
+        if context.action == "covered_call_roll":
+            source_id = self.session.scalar(
+                select(StrategyProposalRecord.candidate_payload["source_proposal_id"].as_string())
+                .where(
+                    *scope, StrategyProposalRecord.id == context.entity_id,
+                    StrategyProposalRecord.proposed_action == "roll_covered_call",
+                    StrategyProposalRecord.status == "approved",
+                )
+            )
+        source = self.session.scalar(
+            select(StrategyProposalRecord.id).where(
+                *scope, StrategyProposalRecord.id == source_id,
+                StrategyProposalRecord.status == "executed",
+            ).with_for_update()
+        )
+        if source is None:
+            raise ValueError("Covered Call buyback requires a current executed source.")
+        rolls = select(StrategyProposalRecord.id).where(
+            *scope, StrategyProposalRecord.proposed_action == "roll_covered_call",
+            StrategyProposalRecord.candidate_payload["source_proposal_id"].as_string() == source,
+        )
+        claim = self.session.scalar(
+            select(OrderIntentRecord.id)
+            .outerjoin(OrderRecord, OrderRecord.order_intent_id == OrderIntentRecord.id)
+            .where(
+                OrderIntentRecord.external_account_id == account_id,
+                OrderIntentRecord.execution_mode == mode.value,
+                OrderIntentRecord.operation == "submit",
+                OrderIntentRecord.idempotency_key != key,
+                OrderIntentRecord.state.not_in(("rejected", "resolved_no_order")),
+                or_(
+                    and_(OrderIntentRecord.action == "covered_call_close", OrderIntentRecord.entity_id == source),
+                    and_(OrderIntentRecord.action == "covered_call_roll", OrderIntentRecord.leg == "roll_buyback",
+                         OrderIntentRecord.entity_id.in_(rolls)),
+                ),
+                or_(
+                    OrderIntentRecord.state != "persisted",
+                    OrderRecord.id.is_(None),
+                    OrderRecord.executed_quantity > 0,
+                    OrderRecord.status.not_in(("canceled", "rejected")),
+                ),
+            ).limit(1)
+        )
+        if claim is not None:
+            raise ValueError("Covered Call buyback is already reserved or filled for this source.")
 
     def mark_submitting(self, intent_id: str) -> BrokerOrderIntent:
         return self._mark_state(intent_id, TradingIntentState.SUBMITTING)
@@ -739,33 +815,25 @@ class SQLAlchemyTradingIntentLedger(TradingIntentLedger):
         external_account_id: str,
         mode: ExecutionMode,
         exclude_action_intent_id: str | None = None,
+        exclude_order_intent_id: str | None = None,
     ) -> bool:
-        order_intent_id = self.session.execute(
-            select(OrderIntentRecord.id)
-            .where(
-                OrderIntentRecord.external_account_id == external_account_id,
-                OrderIntentRecord.execution_mode == mode.value,
-                OrderIntentRecord.state.in_(
-                    [state.value for state in UNRESOLVED_INTENT_STATES]
-                ),
-            )
-            .limit(1)
-        ).scalar_one_or_none()
-        if order_intent_id is not None:
-            return True
-        action_query = select(TradeActionIntentRecord.id).where(
+        states = [state.value for state in UNRESOLVED_INTENT_STATES]
+        orders = select(OrderIntentRecord.id).where(
+            OrderIntentRecord.external_account_id == external_account_id,
+            OrderIntentRecord.execution_mode == mode.value,
+            OrderIntentRecord.state.in_(states),
+        )
+        actions = select(TradeActionIntentRecord.id).where(
             TradeActionIntentRecord.external_account_id == external_account_id,
             TradeActionIntentRecord.execution_mode == mode.value,
-            TradeActionIntentRecord.state.in_(
-                [state.value for state in UNRESOLVED_INTENT_STATES]
-            ),
+            TradeActionIntentRecord.state.in_(states),
         )
+        if exclude_order_intent_id is not None:
+            orders = orders.where(OrderIntentRecord.id != exclude_order_intent_id)
         if exclude_action_intent_id is not None:
-            action_query = action_query.where(
-                TradeActionIntentRecord.id != exclude_action_intent_id
-            )
-        action_intent_id = self.session.execute(action_query.limit(1)).scalar_one_or_none()
-        return action_intent_id is not None
+            actions = actions.where(TradeActionIntentRecord.id != exclude_action_intent_id)
+        # One statement gives both levels of the ledger the same visibility.
+        return bool(self.session.scalar(select(orders.exists() | actions.exists())))
 
     def _mark_state(
         self,

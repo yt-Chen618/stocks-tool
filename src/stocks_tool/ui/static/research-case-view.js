@@ -467,6 +467,21 @@
         const nextAccountId = event.state?.selectedAccountId || "";
         if (currentAccountId && nextAccountId !== currentAccountId) currentScreenId = null;
         currentAccountId = nextAccountId;
+        if (event.payload?.reason === "empty") {
+          ++caseLoadToken;
+          ++pageLoadToken;
+          ++saveGeneration;
+          screens = [];
+          cases = [];
+          screenPage = { cursor: null, hasMore: false, loading: false };
+          casePage = { cursor: null, hasMore: false, loading: false };
+          closeImmutableCase();
+          renderSavedSelectors();
+          setStatus("");
+          const comparison = element("research-compare-result");
+          if (comparison) comparison.textContent = "";
+          return;
+        }
         void loadSavedRecords(event.state);
       }
     });

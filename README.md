@@ -12,7 +12,7 @@ The project is intentionally scoped around:
 
 It does not attempt live autonomous trading in the current phase.
 
-The current source requires `alembic upgrade head` through revision `20261004_0025`. Back up an existing database and validate the upgrade in an isolated restored database first. October 4 adds snapshot mode/provenance, mode-scoped strategy runtime and journals, durable research and market-session records, isolated offline-backtest records and concurrent event deduplication. Legacy snapshots with unverified mode remain preserved and cannot authorize an opening order. Paper entry kill switches and the Zero-DTE execution lock remain in force.
+The current source requires `alembic upgrade head` through revision `20261228_0028`. See [upgrade and rollback](docs/database.md#december-2026-upgrade) for the indexed time window and order-link checks. Back up an existing database and validate the upgrade in an isolated restored database first. October 4 adds snapshot mode/provenance, mode-scoped strategy runtime and journals, durable research and market-session records, isolated offline-backtest records and concurrent event deduplication. Legacy snapshots with unverified mode remain preserved and cannot authorize an opening order. Paper entry kill switches and the Zero-DTE execution lock remain in force.
 
 The active upgrade and requirement-by-requirement acceptance are documented in `docs/professional-workbench-upgrade.md` and `docs/session-summary.md`. Earlier campaign results are historical evidence, not proof that the current working source has passed. See `docs/runtime-operations.md` for migration and recovery.
 
@@ -188,6 +188,7 @@ Then open:
 - `GET /strategies/advisor/run-cards`
 - `GET /strategies/advisor/playbooks`
 - `GET /strategies/advisor/audit`
+- `GET /ops/trade-action-status?external_account_id=LBPT10087357&mode=paper` with the original `Idempotency-Key` header
 - `GET /ops/unattended-status?external_account_id=LBPT10087357&mode=paper`
 - `GET /ops/scheduler?external_account_id=LBPT10087357`
 - `GET /ops/consistency?external_account_id=LBPT10087357&mode=paper`
@@ -218,9 +219,10 @@ Then open:
 Order submission is currently paper-first and broker-native:
 
 - use Longbridge-formatted symbols such as `AAPL.US`
-- `limit` and `market` orders map directly
-- `stop` orders are translated to Longbridge `MIT` or `LIT` based on whether `limit_price` is provided
-- live submission stays blocked unless `ALLOW_LIVE_TRADING=true`
+- manual opening and replacement require a valid limit or stop-limit price, a current trusted USD account snapshot, a matching fresh quote and sufficient unreserved funds
+- market and trigger-only orders can reduce a verified position. A trigger alone cannot authorize opening exposure
+- Longbridge uses one account binding per credential slot. The default paper binding is `LBPT10087357`. An unbound live account is refused independently of the live trading switch
+- after a lost response, keep the original key and refresh the account. The dashboard checks the exact action via `GET /ops/trade-action-status` and never resubmits it automatically
 - local order reconciliation can be pulled on demand through `/orders/sync/longbridge/{external_account_id}`
 - automatic paper reconciliation also runs in the background for active Longbridge broker accounts
 - automatic bull put monitoring also runs in the background for open or exit-pending paper spreads

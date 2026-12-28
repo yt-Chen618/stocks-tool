@@ -1,9 +1,9 @@
-from collections.abc import Collection
-from datetime import datetime
+from collections.abc import Collection, Iterator
+from datetime import datetime, timezone
 from decimal import Decimal
 from uuid import uuid4
 
-from sqlalchemy import exists, select, tuple_
+from sqlalchemy import and_, exists, or_, select, tuple_
 from sqlalchemy.orm import Session, selectinload
 
 from stocks_tool.db.models import BrokerAccountRecord, OrderRecord
@@ -148,6 +148,29 @@ class SQLAlchemyOrderRepository(OrderRepository):
         for record in result:
             yield self._to_domain(record)
 
+    def iter_reservation_orders(
+        self, *, external_account_id: str, mode: ExecutionMode, since: datetime,
+    ) -> Iterator[tuple[Order, datetime]]:
+        query = (
+            select(OrderRecord)
+            .join(OrderRecord.broker_account)
+            .options(selectinload(OrderRecord.broker_account))
+            .where(
+                BrokerAccountRecord.external_account_id == external_account_id,
+                OrderRecord.execution_mode == mode.value,
+                or_(
+                    OrderRecord.status.in_(("created", "submitted", "partially_filled")),
+                    and_(
+                        OrderRecord.exposure_changed_at >= since,
+                        or_(OrderRecord.executed_quantity > 0, OrderRecord.status == "filled"),
+                    ),
+                ),
+            )
+            .execution_options(yield_per=200, populate_existing=True)
+        )
+        for record in self.session.scalars(query):
+            yield self._to_domain(record), record.exposure_changed_at
+
     def list_orders_page(
         self,
         *,
@@ -271,6 +294,16 @@ class SQLAlchemyOrderRepository(OrderRepository):
         return broker_account.id if broker_account is not None else None
 
     def _apply_order(self, record: OrderRecord, order: Order) -> None:
+        # Use the local observation time, not the transaction start or a
+        # backdated broker timestamp, to compare mutations with snapshot reads.
+        if (
+            record.status, record.executed_quantity, record.executed_price, record.quantity,
+            record.limit_price, record.stop_price, record.order_type, record.symbol, record.side,
+        ) != (
+            order.status.value, order.executed_quantity, order.executed_price, order.quantity,
+            order.limit_price, order.stop_price, order.order_type.value, order.symbol, order.side.value,
+        ):
+            record.exposure_changed_at = datetime.now(timezone.utc)
         record.broker_account_id = self._resolve_broker_account_id(self.session, order)
         record.broker = order.broker.value
         record.trade_plan_id = order.trade_plan_id

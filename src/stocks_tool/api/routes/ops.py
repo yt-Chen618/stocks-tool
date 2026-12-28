@@ -1,6 +1,9 @@
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel
+
+from stocks_tool.api.idempotency import require_idempotency_key
 
 from stocks_tool.api.dependencies import (
     get_longbridge_adapter,
@@ -32,6 +35,34 @@ from stocks_tool.domain.models import (
 
 
 router = APIRouter(prefix="/ops", tags=["ops"])
+
+
+class TradeActionStatus(BaseModel):
+    id: str
+    external_account_id: str
+    mode: ExecutionMode
+    idempotency_key: str
+    state: TradingIntentState
+
+
+@router.get("/trade-action-status", response_model=TradeActionStatus)
+def trade_action_status(
+    response: Response,
+    external_account_id: str = Query(min_length=1, max_length=64),
+    mode: ExecutionMode = Query(...),
+    idempotency_key: str = Depends(require_idempotency_key),
+    service: OrderService = Depends(get_order_service),
+) -> TradeActionStatus:
+    """Read an exact action after transport failure. Absence is not a terminal result."""
+    action = service.find_trade_action(
+        external_account_id=external_account_id, mode=mode, idempotency_key=idempotency_key,
+    )
+    if action is None:
+        raise HTTPException(
+            status_code=404, detail="Trade action not found.", headers={"Cache-Control": "no-store"},
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return TradeActionStatus.model_validate(action, from_attributes=True)
 
 
 @router.get("/trade-actions", response_model=list[TradeActionIntent])

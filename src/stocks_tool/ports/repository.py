@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterator
 from datetime import date, datetime
 
+from stocks_tool.domain.bull_put_settlement import BullPutSettlement
 from stocks_tool.domain.enums import (
     AccountSnapshotProvenance,
     BrokerName,
@@ -256,6 +257,13 @@ class OrderRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def iter_reservation_orders(
+        self, *, external_account_id: str, mode: ExecutionMode, since: datetime,
+    ) -> Iterator[tuple[Order, datetime]]:
+        """Working orders and recent fills, with their last exposure change time."""
+        raise NotImplementedError
+
+    @abstractmethod
     def list_orders_page(
         self,
         *,
@@ -430,6 +438,11 @@ class BullPutSpreadRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def settle_close(self, settlement: BullPutSettlement) -> BullPutSpread:
+        """Commit the versioned close, daily accounting and journal together."""
+        raise NotImplementedError
+
+    @abstractmethod
     def update_spread(
         self,
         spread: BullPutSpread,
@@ -493,6 +506,13 @@ class PreOpenAssessmentRunRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def timeline_runs(
+        self, *, external_account_id: str, start: datetime, end: datetime,
+        symbols: list[str], cursor_at: datetime | None, cursor_id: str | None, limit: int,
+    ) -> list[PreOpenAssessmentRun]:
+        raise NotImplementedError
+
+    @abstractmethod
     def upsert_run(
         self,
         run: PreOpenAssessmentRun,
@@ -502,7 +522,9 @@ class PreOpenAssessmentRunRepository(ABC):
 
 class SchedulerJobRunRepository(ABC):
     @abstractmethod
-    def create_run(self, run: SchedulerJobRun, *, update_task_state: bool = True) -> SchedulerJobRun:
+    def create_run(
+        self, run: SchedulerJobRun, *, update_task_state: bool = True, lease_owner: str | None = None,
+    ) -> SchedulerJobRun:
         raise NotImplementedError
 
     @abstractmethod
@@ -547,6 +569,13 @@ class SchedulerTaskStateRepository(ABC):
         lease_expires_at: datetime,
         now: datetime,
     ) -> SchedulerTaskState:
+        raise NotImplementedError
+
+    @abstractmethod
+    def renew_lease(
+        self, *, external_account_id: str, job_key: str, lease_owner: str,
+        now: datetime, lease_expires_at: datetime,
+    ) -> bool:
         raise NotImplementedError
 
     @abstractmethod

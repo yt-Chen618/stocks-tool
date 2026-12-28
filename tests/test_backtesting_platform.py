@@ -721,7 +721,10 @@ def test_formal_holdout_requires_matching_completed_validation_freeze(session, t
             return {"kind": "docker", "run_id": context.run_id}
 
         def run(self, context):
-            return {"metrics": {"trade_count": 0}, "trades": [], "equity_curve": [], "warnings": []}
+            return {
+                "metrics": {"trade_count": 0}, "trades": [], "equity_curve": [], "warnings": [],
+                "raw_payload": {"runtimeStatistics": {"Pending Order Groups": "0", "Unhedged Order Groups": "0"}},
+            }
 
         def cancel(self, run_id):
             return True
@@ -847,3 +850,62 @@ def test_global_lease_heartbeat_prevents_second_owner_after_original_ttl(session
     assert repo.acquire_global_lease(owner="one", run_id="run-one", now=now, ttl_seconds=1)
     assert repo.renew_global_lease(owner="one", run_id="run-one", now=now + timedelta(milliseconds=800), ttl_seconds=1)
     assert repo.acquire_global_lease(owner="two", run_id="run-two", now=now + timedelta(seconds=1.2), ttl_seconds=1) is False
+
+
+def test_session_coverage_is_per_underlying_per_session_even_in_mixed_files(tmp_path):
+    quotes = tmp_path / "option_quotes.csv"
+    quotes.write_text(
+        "symbol,underlying,expiration,strike,right,date,bid,ask,available_at\n"
+        "SPY240119P450000,SPY,2024-01-19,450,put,2024-01-02,1,2,2024-01-02T15:00:00Z\n"
+        "QQQ240119P400000,QQQ,2024-01-19,400,put,2024-01-03,1,2,2024-01-03T15:00:00Z\n",
+        encoding="utf-8",
+    )
+    bars = tmp_path / "underlying_bars.csv"
+    bars.write_text(
+        "symbol,date,open,high,low,close,volume,available_at\n"
+        "SPY,2024-01-02,400,410,390,405,100,2024-01-02T21:00:00Z\n"
+        "QQQ,2024-01-03,400,410,390,405,100,2024-01-03T21:00:00Z\n",
+        encoding="utf-8",
+    )
+    inputs = [
+        inspect_lean_file(quotes, DatasetCategory.OPTION_QUOTES),
+        inspect_lean_file(bars, DatasetCategory.UNDERLYING_BARS),
+    ]
+    assert all(item.data_file.schema_valid for item in inputs)
+    gaps = validate_session_coverage(
+        inputs, requested_start=date(2024, 1, 2), requested_end=date(2024, 1, 3), symbols=["SPY","QQQ"]
+    )
+    for kind in ["underlying_bars", "option_quotes"]:
+        assert f"{kind}:SPY:missing_sessions=1:first=2024-01-03:last=2024-01-03" in gaps
+        assert f"{kind}:QQQ:missing_sessions=1:first=2024-01-02:last=2024-01-02" in gaps
+    second = tmp_path / "other.csv"
+    second.write_text(quotes.read_text().replace("2024-01-02","2024-01-03"))
+    gaps = validate_session_coverage(
+        [*inputs, inspect_lean_file(second, DatasetCategory.OPTION_QUOTES)],
+        requested_start=date(2024, 1, 2), requested_end=date(2024, 1, 3), symbols=["SPY"],
+    )
+    assert not any(gap.startswith("option_quotes:SPY:") for gap in gaps)
+
+
+@pytest.mark.parametrize(("pending", "unhedged"), [("1","0"), ("0",1), ("bad","0"), ("0",None)])
+def test_incomplete_engine_order_groups_cannot_be_accepted(pending, unhedged):
+    from stocks_tool.adapters.backtesting.lean import normalize_lean_result, LeanExecutionError
+
+    normalized = normalize_lean_result({
+        "runtimeStatistics": {"Pending Order Groups": pending, "Unhedged Order Groups": unhedged},
+        "statistics": {"Total Orders": "2"},
+    })
+    with pytest.raises(LeanExecutionError, match="order groups"):
+        BacktestingService._parse_result("incomplete", normalized)
+
+
+def test_formal_result_requires_explicit_zero_order_group_counters():
+    from stocks_tool.adapters.backtesting.lean import normalize_lean_result, LeanExecutionError
+
+    payload = {"metrics": {}, "trades": [], "equity_curve": []}
+    with pytest.raises(LeanExecutionError, match="order groups"):
+        BacktestingService._parse_result("no-stats", payload, formal=True)
+    normalized = normalize_lean_result({
+        "RuntimeStatistics": {"Pending Order Groups": "0", "Unhedged Order Groups": 0},
+    })
+    assert BacktestingService._parse_result("complete", normalized, formal=True).run_id == "complete"

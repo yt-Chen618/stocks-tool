@@ -4,6 +4,7 @@
   let initialized = false;
   let loadToken = 0;
   let events = [];
+  let incomplete = false;
   let preOpen = null;
 
   function ui() { return window.StocksToolWorkbenchUI; }
@@ -117,10 +118,13 @@
     const status = node("market-explanation-status");
     if (!list || !summary || !facts || !status) return;
     const assessment = ui().objectPayload(preOpen);
-    const quality = assessment.freshness_status || (events.length ? "local" : "unavailable");
+    const quality = incomplete ? "partial" : assessment.freshness_status || (events.length ? "local" : "unavailable");
     status.textContent = qualityLabel(quality);
     status.dataset.tone = quality === "live" && !demoMode() ? "success" : ["unavailable", "error"].includes(quality) ? "error" : "warning";
-    summary.textContent = ui().text(
+    summary.textContent = incomplete ? ui().text(
+      "时间线未加载完整，当前仅显示已读取的记录。请刷新重试。",
+      "Only part of the timeline loaded. Refresh to retry the remaining records.",
+    ) : ui().text(
       "时间线把事件和盘前代理放在同一个可读顺序里。事件本身不构成交易建议，存档数据会明确标注。",
       "The timeline puts events and pre-open proxies in one readable order. Events are not trade instructions, and stored data is labelled.",
     );
@@ -142,26 +146,32 @@
     }).join("");
   }
 
-  async function loadAllTimelinePages(initialPayload, baseUrl, accountId) {
-    if (Array.isArray(initialPayload)) return initialPayload;
-    let payload = initialPayload && typeof initialPayload === "object" ? initialPayload : {};
-    const rows = Array.isArray(payload.items)
-      ? [...payload.items]
-      : Array.isArray(payload.events) ? [...payload.events] : [];
+  async function loadAllTimelinePages(initialPayload, baseUrl, accountId, token) {
+    if (Array.isArray(initialPayload)) return { rows: initialPayload, incomplete: false };
+    const rows = [];
     const seenCursors = new Set();
-    while (payload.has_more && payload.next_cursor && !seenCursors.has(payload.next_cursor)) {
+    let payload = initialPayload;
+    while (payload) {
+      const page = payload.items ?? payload.events;
+      if (!Array.isArray(page)) return { rows, incomplete: true };
+      rows.push(...page);
+      if (!payload.has_more) return { rows, incomplete: false };
+      if (!payload.next_cursor || seenCursors.has(payload.next_cursor)) break;
       seenCursors.add(payload.next_cursor);
-      payload = await ui().fetchJson(`${baseUrl}&cursor=${encodeURIComponent(payload.next_cursor)}`);
-      if (accountId !== ui().accountId()) return [];
-      if (Array.isArray(payload?.items)) rows.push(...payload.items);
-      else if (Array.isArray(payload?.events)) rows.push(...payload.events);
+      try {
+        payload = await ui().fetchJson(`${baseUrl}&cursor=${encodeURIComponent(payload.next_cursor)}`);
+      } catch (_error) {
+        break;
+      }
+      if (token !== loadToken || accountId !== ui().accountId()) return null;
     }
-    return rows;
+    return { rows, incomplete: true };
   }
 
   async function load() {
     const state = ui().getState() || {};
     const accountId = state.selectedAccountId || ui().accountId();
+    const generation = state.accountLoadGeneration;
     if (!accountId) return;
     const token = ++loadToken;
     const timelineUrl = `/research/timeline?external_account_id=${encodeURIComponent(accountId)}&mode=paper&limit=100`;
@@ -169,15 +179,14 @@
       { key: "timeline", url: timelineUrl },
     ], state).catch((error) => ({ discarded: false, values: {}, errors: { timeline: error?.message || "timeline unavailable" } }));
     if (result.discarded || token !== loadToken || accountId !== ui().accountId()) return;
-    try {
-      events = await loadAllTimelinePages(result.values.timeline, timelineUrl, accountId);
-    } catch (_error) {
-      events = result.values.timeline ? ui().arrayPayload(result.values.timeline, ["items", "events", "timeline"]) : [];
-    }
+    const loaded = result.errors.timeline
+      ? { rows: [], incomplete: false }
+      : await loadAllTimelinePages(result.values.timeline, timelineUrl, accountId, token);
+    if (!loaded || token !== loadToken || accountId !== ui().accountId() ||
+        generation !== ui().getState()?.accountLoadGeneration) return;
+    events = loaded.rows;
+    incomplete = loaded.incomplete;
     preOpen = state.preOpenRuns?.[0]?.assessment || state.preOpenAssessment || null;
-    if (result.errors.timeline) {
-      events = [];
-    }
     render();
   }
 
@@ -187,7 +196,15 @@
     ui().subscribe((event) => {
       if (event.type === "workspace" && event.workspace === "macro") void load();
       if (event.type === "account-state") {
-        preOpen = event.state?.preOpenAssessment || preOpen;
+        if (event.payload?.reason === "empty") {
+          ++loadToken;
+          events = [];
+          preOpen = null;
+          incomplete = false;
+          render();
+          return;
+        }
+        preOpen = event.state?.preOpenAssessment || null;
         if (ui().getWorkspace() === "macro") void load();
       }
     });
