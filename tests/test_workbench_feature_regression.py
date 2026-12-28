@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import socket
+import subprocess
 import sys
 from pathlib import Path
 
@@ -48,3 +49,52 @@ def test_source_identity_covers_owned_flow_and_fixture_sources() -> None:
     assert identity["files"]["src/stocks_tool/ui/static/workspace.css"]
     assert identity["files"]["src/stocks_tool/ui/static/app.css"]
     assert ".env" not in "\n".join(identity["files"])
+
+
+def test_mobile_snapshot_waits_for_disabled_controls_and_rejects_enabled_buttons() -> None:
+    """The viewport can change before the media-query listener disables the buttons."""
+    result = subprocess.run(
+        [
+            "node", "--input-type=commonjs", "-e",
+            r"""
+            const assert = require("node:assert/strict");
+            const { assertResponsive } = require("./scripts/workbench_feature_browser_flow");
+            const labels = ["研究", "策略", "市场", "持仓", "运行与安全"].map(label => ({
+              getAttribute: () => label, querySelector: () => ({}),
+            }));
+            global.window = { innerWidth: 760, matchMedia: () => ({ matches: true }) };
+            global.getComputedStyle = () => ({ content: "" });
+            let resizePending = true;
+            const button = { disabled: false, getAttribute: () => String(button.disabled) };
+            global.document = {
+              documentElement: { scrollWidth: 760 },
+              querySelector: () => ({ getBoundingClientRect: () => ({ height: 90 }) }),
+              querySelectorAll: selector => {
+                if (!selector.includes("broker-mutation")) return labels;
+                if (resizePending) {
+                  resizePending = false;
+                  queueMicrotask(() => { button.disabled = true; });
+                }
+                return [button];
+              },
+            };
+            const page = {
+              setViewportSize: async () => {},
+              waitForFunction: async (fn, width) => assert.ok(fn(width)),
+              evaluate: async fn => fn(),
+            };
+            (async () => {
+              const snapshot = await assertResponsive(page, 760, 1000);
+              assert.equal(snapshot.mobileMutationState[0].disabled, true);
+              button.disabled = false;
+              button.getAttribute = () => "true";
+              await assert.rejects(assertResponsive(page, 760, 100), /mobile broker-write safety/);
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """,
+        ],
+        cwd=SCRIPTS.parent,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr

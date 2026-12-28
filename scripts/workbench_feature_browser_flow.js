@@ -219,6 +219,19 @@ async function assertResponsive(page, width, timeoutMs) {
     timeoutMs,
     `no horizontal overflow at ${width}px`,
   );
+  // A resize can update innerWidth before the media-query listener locks the buttons.
+  // Capture the state used by the assertions only after that transition completes.
+  if (width <= 780) {
+    await waitFor(
+      async () => page.evaluate(() => {
+        const controls = Array.from(document.querySelectorAll("[data-broker-mutation='true']"));
+        const mobile = window.matchMedia?.("(max-width: 780px)")?.matches ?? window.innerWidth <= 780;
+        return mobile && controls.length > 0 && controls.every((node) => node.disabled && node.getAttribute("aria-disabled") === "true");
+      }),
+      timeoutMs,
+      `mobile broker-write safety state at ${width}px`,
+    );
+  }
   const geometry = await page.evaluate(() => {
     const topbar = document.querySelector(".workspace-topbar")?.getBoundingClientRect();
     const labels = Array.from(document.querySelectorAll("#workspace-sidebar [data-workspace-option]"));
@@ -238,17 +251,8 @@ async function assertResponsive(page, width, timeoutMs) {
   });
   assert(geometry.topbarHeight > 0 && geometry.topbarHeight <= (width <= 780 ? 240 : 170), `Topbar height is unreasonable at ${width}px: ${geometry.topbarHeight}`);
   if (width <= 780) {
-    await waitFor(
-      async () => page.evaluate(() => {
-        const controls = Array.from(document.querySelectorAll("[data-broker-mutation='true']"));
-        const mobile = window.matchMedia?.("(max-width: 780px)")?.matches ?? window.innerWidth <= 780;
-        return mobile && controls.length > 0 && controls.every((node) => node.disabled || node.getAttribute("aria-disabled") === "true");
-      }),
-      timeoutMs,
-      `mobile broker-write safety state at ${width}px`,
-    );
     assert(geometry.mobileMutationState.length > 0, "No broker-write controls were rendered for the mobile safety check.");
-    assert(geometry.mobileMutationState.every((item) => item.disabled || item.ariaDisabled === "true"), `Broker-write control was enabled at ${width}px: ${JSON.stringify(geometry.mobileMutationState)}`);
+    assert(geometry.mobileMutationState.every((item) => item.disabled && item.ariaDisabled === "true"), `Broker-write control was enabled at ${width}px: ${JSON.stringify(geometry.mobileMutationState)}`);
     const expectedLabels = ["研究", "策略", "市场", "持仓", "运行与安全"];
     assert(expectedLabels.every((label) => geometry.chineseLabels.some((item) => String(item.after).includes(label) || item.aria === label)), `Chinese mobile labels are not readable: ${JSON.stringify(geometry.chineseLabels)}`);
   }
@@ -924,9 +928,13 @@ async function main() {
   }
 }
 
-main().then((result) => {
-  process.stdout.write(`${JSON.stringify(result)}\n`);
-}).catch((error) => {
-  process.stdout.write(`${JSON.stringify(error.browserPayload || { rendered: false, error: error?.stack || error?.message || String(error) })}\n`);
-  process.exitCode = 1;
-});
+module.exports = { assertResponsive };
+
+if (require.main === module) {
+  main().then((result) => {
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+  }).catch((error) => {
+    process.stdout.write(`${JSON.stringify(error.browserPayload || { rendered: false, error: error?.stack || error?.message || String(error) })}\n`);
+    process.exitCode = 1;
+  });
+}
